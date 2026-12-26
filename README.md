@@ -1,22 +1,24 @@
 # Codex Session Controls
 
-Codex Session Controls is a small, dependency-free Python hook for storing
-settings independently for each Codex session.
+Codex Session Controls adds local, session-scoped memory to Codex using Python
+3.10+ and SQLite.
 
 ## What it does
 
 - Intercepts `:cs ...` in Codex's `UserPromptSubmit` hook before a model turn.
-- Stores per-session compression-policy settings, a recall switch, and up to 10
-  pinned rules under `$CODEX_HOME/session-controls/`.
-- Supports shared defaults for newly initialized sessions.
+- Indexes user messages and final answers from prompts, Stop events and supported
+  JSONL rollouts. Keeps rules, snapshots and history under `$CODEX_HOME/session-controls/`.
+- Adds up to 10 pinned rules and relevant historical excerpts to model context.
+  Excerpts include source IDs and timestamps and consume context tokens.
 - Installs and removes only its own hook entry, preserving unrelated hooks.
 - Can check for and fast-forward to updates from the configured Git `origin`.
 
-**Important:** `native`, `replies`, `context`, and `hybrid` are currently
-configuration values only. Custom compaction is not connected. The recall
-switch and pinned rules are also stored but are not yet injected into Codex
-context. Until those features are implemented, Codex's native compaction is the
-only live compaction behavior.
+New sessions default to `hybrid 75 80 keep 20` with automatic recall. Explicit
+defaults and existing per-session settings take precedence. The first regular
+hook event saves the session settings. Thresholds create local snapshots.
+Codex controls the timing and contents of native compaction. A PreCompact hook
+saves a checkpoint and SessionStart restores excerpts on compact or resume.
+See [Codex hook events](https://developers.openai.com/codex/hooks/).
 
 ## Install
 
@@ -26,8 +28,10 @@ From a checkout of this repository:
 python3 -m codex_session_controls.cli install
 ```
 
-Review/trust the hook in Codex with `/hooks` if Codex asks. Remove only this
-project's hook with:
+Run install again when upgrading from 0.1. Review the four handlers in Codex
+with `/hooks` (UserPromptSubmit, SessionStart, Stop and PreCompact). Codex skips
+untrusted hooks. Check registration with `python3 -m codex_session_controls.cli doctor`.
+Remove the handlers using the same Python interpreter and checkout:
 
 ```sh
 python3 -m codex_session_controls.cli uninstall
@@ -46,12 +50,30 @@ sending it to the model:
 ```text
 :cs                         # show this session's status
 :cs on                      # enable reply-count policy using current values
-:cs off                     # select native Codex compaction
+:cs off                     # pause local recording, snapshots and injection
 :cs replies 75 keep 20      # configure reply-count policy
 :cs context 80              # configure context percentage policy
 :cs hybrid 75 80 keep 20    # configure either threshold
 :cs reset                   # restore this session's defaults
-:cs recall off              # set this session's recall flag
+:cs recall off              # pause history injection; rules and recording stay active
+:cs recall auto             # retrieve up to three matches
+:cs recall deep             # retrieve up to eight matches
+:cs recall passive          # search only for explicit history questions
+:cs recall last             # IDs of last delivered excerpts
+:cs recall stats
+
+:cs memory list
+:cs memory search 数据库
+:cs memory show 1
+:cs memory forget 1
+:cs scope project           # session (default), project or global
+:cs memory set db 数据库采用 PostgreSQL
+:cs scope session
+:cs snapshot
+:cs snapshot list
+:cs restore 1               # insert excerpts on the next ordinary prompt
+:cs doctor
+:cs benchmark               # offline, temporary synthetic corpus
 
 :cs rule add 所有回复使用中文
 :cs rule list
@@ -73,6 +95,43 @@ The update command requires a Git checkout with an `origin` remote and a clean
 working tree. It only fast-forwards the current branch; it refuses local edits
 or commits not present on `origin`. The next hook invocation uses the updated
 code.
+
+## Terminal and clients without hooks
+
+Run from this checkout or use the installed `codex-session-controls` entry point.
+`current` and bare `sync` use `CODEX_THREAD_ID`. Supply an explicit ID in an
+external shell. A manual sync indexes a local rollout for search. Automatic
+injection requires a client that runs the hooks and accepts additional context.
+
+```sh
+python3 -m codex_session_controls.cli default hybrid 75 80 keep 20
+python3 -m codex_session_controls.cli default recall auto
+python3 -m codex_session_controls.cli current status
+python3 -m codex_session_controls.cli sync SESSION_ID
+python3 -m codex_session_controls.cli command SESSION_ID memory search WebSocket
+python3 -m codex_session_controls.cli benchmark
+```
+
+## Data and limits
+
+- Session databases contain local plain-text conversation history. The first
+  sync reads existing messages in the session. Subsequent calls read complete
+  new JSONL lines. Token thresholds use the latest reported usage and context
+  window. With missing usage information, reply and lifecycle events still work.
+- Project and global scopes share explicitly saved notes only. Select the same
+  scope in each session. Project identity uses the nearest Git working tree or
+  the working directory. Setting the same key supersedes the old note. Ordinary
+  conversation conflicts still require judgment. Forget removes the local entry
+  from retrieval and restoration. Codex retains its own transcript.
+- Search uses SQLite FTS5 ranking, identifier tokens and Chinese bigrams.
+  Python builds without FTS5 scan messages directly. The synthetic benchmark
+  measures top-three retrieval across 1,000 turns and 20 local checkpoints.
+- Snapshots store references to the original goal, latest request, progress and
+  keyword-selected decisions, constraints and pending work. The recent window
+  considers up to two messages per requested reply, capped at 50 messages.
+  Each excerpt is limited to 360 characters. Injection prioritizes rules and
+  uses at most 7,500 UTF-8 bytes per event, scaling down history as context fills.
+  Use `memory show ID` to inspect a complete message in the selected scope.
 
 ## Test
 

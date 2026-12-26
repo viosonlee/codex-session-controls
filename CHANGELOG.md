@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- Added automatic session initialization, local SQLite history, scoped notes, Chinese and code search, and pinned-rule injection.
+- Added threshold checkpoints, PreCompact snapshots, and bounded context restoration after compaction and resume.
+- Added command-line synchronization, diagnostics and an offline retrieval benchmark. Re-run install and review the four hooks in Codex.
+
 ## 0.1.0
 
 - Introduced Codex Session Controls with per-session state, a zero-model-cost `:cs` hook command, and a native-compaction option.

@@ -5,12 +5,9 @@ from dataclasses import asdict
 import re
 import shlex
 from pathlib import Path
-from typing import Any
+from . import memory_commands
 
 from .state import (
-    DEFAULT_CONTEXT,
-    DEFAULT_KEEP,
-    DEFAULT_REPLIES,
     DEFAULT_RULE_LIMIT,
     Compression,
     Rule,
@@ -18,6 +15,7 @@ from .state import (
     load_defaults,
     load_state,
     save_defaults,
+    session_controls_home,
     update_state,
     utc_now,
 )
@@ -106,14 +104,10 @@ def _policy_from_tokens(tokens: list[str], current: Compression | None = None) -
     return Compression("hybrid", reply_threshold, keep if keep is not None else base.keep_replies, context_percent)
 
 
-def _set_policy(state: SessionState, policy: Compression) -> None:
-    state.compression = policy
-
-
 def _format_compression(compression: Compression) -> str:
     mode = compression.mode
     if mode == "native":
-        return "native (Codex controls compaction)"
+        return "native (local memory paused)"
     if mode == "replies":
         return f"replies (every {compression.reply_threshold}; keep {compression.keep_replies})"
     if mode == "context":
@@ -124,8 +118,8 @@ def _format_compression(compression: Compression) -> str:
 def format_status(state: SessionState, *, prefix: str = "") -> str:
     lines = [
         f"{prefix}session: {state.session_id}",
-        f"{prefix}compression: {_format_compression(state.compression)}",
-        f"{prefix}recall: {'on' if state.recall else 'off'}",
+        f"{prefix}snapshots: {_format_compression(state.compression)} (Codex controls compaction)",
+        f"{prefix}recall: {state.recall_mode if state.recall else 'off'}; scope: {state.scope}",
         f"{prefix}rules: {len(state.rules)}/{DEFAULT_RULE_LIMIT}",
     ]
     for rule in state.rules:
@@ -136,13 +130,15 @@ def format_status(state: SessionState, *, prefix: str = "") -> str:
 def _format_defaults(root: Path | None) -> str:
     raw = load_defaults(root)
     compression = Compression(**raw["compression"])
-    return f"defaults: compression {_format_compression(compression)}; recall {'on' if raw.get('recall', True) else 'off'}"
+    return f"defaults: snapshots {_format_compression(compression)}; recall {raw['recall_mode'] if raw['recall'] else 'off'}"
 
 
 def _reset_state(state: SessionState, root: Path | None) -> None:
     raw = load_defaults(root)
     state.compression = Compression(**raw["compression"])
     state.recall = bool(raw.get("recall", True))
+    state.recall_mode = raw['recall_mode']
+    state.scope = 'session'
     state.rules = []
 
 
@@ -194,16 +190,28 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
     if not tokens:
         return _format_defaults(root)
     if tokens[0].lower() == "reset":
-        save_defaults(lambda value: value.update({"compression": asdict(Compression()), "recall": True}), root)
+        save_defaults(lambda value: value.update(compression=asdict(Compression()), recall=True, recall_mode='auto'), root)
         return "defaults reset"
-    raw = load_defaults(root)
-    current = Compression(**raw["compression"])
-    policy = _policy_from_tokens(tokens, current)
-    save_defaults(lambda value: value.update({"compression": asdict(policy)}), root)
-    return f"defaults updated: {_format_compression(policy)}"
+    def change(value: dict) -> None:
+        if tokens[0] == 'recall':
+            value.update(_recall_settings(tokens[1:]))
+        else:
+            current = Compression(**value['compression'])
+            policy = ['replies', *tokens[1:]] if tokens[0] == 'on' else tokens
+            value['compression'] = asdict(_policy_from_tokens(policy, current))
+    save_defaults(change, root)
+    return f"defaults updated: {_format_defaults(root)}"
 
 
-def execute_command(session_id: str, argline: str, root: Path | None = None) -> str:
+def _recall_settings(args: list[str]) -> dict:
+    if len(args) != 1 or args[0] not in ('on', 'off', 'passive', 'auto', 'deep'):
+        raise CommandError('usage: recall on|off|passive|auto|deep|last|stats')
+    if args[0] in ('on', 'off'):
+        return {'recall': args[0] == 'on'}
+    return {'recall': True, 'recall_mode': args[0]}
+
+
+def execute_command(session_id: str, argline: str, root: Path | None = None, *, cwd: Path | None = None) -> str:
     try:
         tokens = shlex.split(argline, posix=True) if argline.strip() else ["status"]
     except ValueError as exc:
@@ -216,19 +224,25 @@ def execute_command(session_id: str, argline: str, root: Path | None = None) -> 
         return "\n".join([
             ":cs or :cs status — show this session's settings",
             ":cs on [replies] — enable reply-count mode",
-            ":cs off or :cs native — use Codex native compaction",
+            ":cs off or :cs native — pause local memory, snapshots and injections",
             ":cs replies N [keep M] — set reply threshold and retained-reply target",
             ":cs context P — set context percentage threshold (1-100)",
             ":cs hybrid N P [keep M] — use reply or context threshold",
             ":cs reset — restore defaults for this session",
-            ":cs recall on|off — toggle this session's recall setting",
+            ":cs recall on|off|auto|passive|deep|last|stats",
+            ":cs memory list | search TEXT | show ID | set KEY TEXT | forget ID",
+            ":cs scope session|project|global — select the notes store",
+            ":cs snapshot [list] | restore ID | doctor | benchmark",
             ":cs rule add TEXT | list | edit ID TEXT | remove ID | clear",
             ":cs default — show defaults; default MODE ... to change; default reset to restore",
             ":cs update [--check] — fetch and fast-forward from origin without overwriting local changes",
             ":cs help — show this help",
-            "Note: replies/context/hybrid settings are stored, but automatic custom compaction is not connected yet.",
+            "Thresholds trigger local snapshots. Codex controls native compaction.",
             "The old :vcc prefix remains available as an alias.",
         ])
+    if action == 'benchmark':
+        from .benchmark import benchmark
+        return benchmark()
     if action == "default":
         return _default_command(tokens[1:], root)
     if action == "update":
@@ -249,17 +263,26 @@ def execute_command(session_id: str, argline: str, root: Path | None = None) -> 
         def change(state: SessionState) -> None:
             state.compression = _policy_from_tokens(tokens, state.compression)
         state = update_state(session_id, change, root)
-        return f"compression updated: {_format_compression(state.compression)}"
+        return f"snapshot policy: {_format_compression(state.compression)}"
     if action == "status":
         return format_status(load_state(session_id, root), prefix="")
     if action == "reset":
         state = update_state(session_id, lambda current: _reset_state(current, root), root)
         return f"session reset\n{format_status(state)}"
-    if action == "recall":
-        if len(tokens) != 2 or tokens[1].lower() not in {"on", "off"}:
-            raise CommandError("usage: recall on|off")
-        state = update_state(session_id, lambda current: setattr(current, "recall", tokens[1].lower() == "on"), root)
-        return f"recall {'on' if state.recall else 'off'}"
+    if action == 'scope':
+        if len(tokens) != 2 or tokens[1] not in ('session', 'project', 'global'):
+            raise CommandError('usage: scope session|project|global')
+        state = update_state(session_id, lambda current: setattr(current, 'scope', tokens[1]), root)
+        return f'scope: {state.scope}'
+    if action == 'recall' and tokens[1:] not in (['last'], ['stats']):
+        settings = _recall_settings([token.lower() for token in tokens[1:]])
+        def set_recall(current: SessionState) -> None:
+            current.recall = settings['recall']
+            current.recall_mode = settings.get('recall_mode', current.recall_mode)
+        state = update_state(session_id, set_recall, root)
+        return f"recall {state.recall_mode if state.recall else 'off'}"
+    if action in ('memory', 'snapshot', 'restore', 'doctor', 'recall'):
+        return memory_commands.run(load_state(session_id, root), tokens, root or session_controls_home(), cwd or Path.cwd())
     if action == "rule":
         result: str = ""
         def change(state: SessionState) -> None:

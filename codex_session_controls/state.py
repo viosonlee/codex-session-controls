@@ -13,7 +13,7 @@ try:
 except ImportError:
     fcntl = None
 
-SCHEMA = 1
+SCHEMA = 2
 DEFAULT_KEEP = 20
 DEFAULT_REPLIES = 75
 DEFAULT_CONTEXT = 80
@@ -21,7 +21,7 @@ DEFAULT_RULE_LIMIT = 10
 
 @dataclass
 class Compression:
-    mode: str = "native"
+    mode: str = "hybrid"
     reply_threshold: int = DEFAULT_REPLIES
     keep_replies: int = DEFAULT_KEEP
     context_percent: int = DEFAULT_CONTEXT
@@ -41,6 +41,8 @@ class SessionState:
     compression: Compression = field(default_factory=Compression)
     recall: bool = True
     rules: list[Rule] = field(default_factory=list)
+    recall_mode: str = "auto"
+    scope: str = "session"
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["schema"] = SCHEMA
@@ -70,7 +72,7 @@ def vcc_home(environ: dict[str, str] | None = None) -> Path:
 
 def _safe_session_id(session_id: str) -> str:
     value = "".join(ch for ch in session_id if ch.isalnum() or ch in "._-")
-    if not value or value != session_id:
+    if not value or value != session_id or value in {".", ".."}:
         raise ValueError("invalid Codex session id")
     return value
 
@@ -81,7 +83,7 @@ def defaults_path(root: Path | None = None) -> Path:
     return (root or session_controls_home()) / "defaults.json"
 
 def _default_dict() -> dict[str, Any]:
-    return {"schema": SCHEMA, "compression": asdict(Compression()), "recall": True, "rules": []}
+    return SessionState().to_dict()
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
@@ -113,7 +115,7 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
     if not isinstance(compression_raw, dict):
         compression_raw = {}
     mode = compression_raw.get("mode", "native")
-    if mode not in {"native", "replies", "context", "hybrid"}:
+    if mode not in ("native", "replies", "context", "hybrid"):
         mode = "native"
     compression = Compression(
         mode=mode,
@@ -143,11 +145,14 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
         compression=compression,
         recall=bool(raw.get("recall", True)),
         rules=rules,
+        recall_mode=raw.get("recall_mode") if raw.get("recall_mode") in ("auto", "passive", "deep") else "auto",
+        scope=raw.get("scope") if raw.get("scope") in ("project", "global") else "session",
     )
 
 def load_defaults(root: Path | None = None) -> dict[str, Any]:
     state = _normalize(_read_json(defaults_path(root)) or _default_dict(), "defaults")
-    return {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall, "rules": []}
+    return {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
+            "recall_mode": state.recall_mode, "rules": []}
 
 def load_state(session_id: str, root: Path | None = None) -> SessionState:
     path = session_path(session_id, root)
@@ -174,19 +179,19 @@ def save_state(state: SessionState, root: Path | None = None) -> None:
     _atomic_write(session_path(state.session_id, root), state.to_dict())
 
 @contextmanager
-def locked_state(session_id: str, root: Path | None = None) -> Iterator[SessionState]:
-    path = session_path(session_id, root)
+def locked_file(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a+", encoding="utf-8") as lock:
         if fcntl is not None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+@contextmanager
+def locked_state(session_id: str, root: Path | None = None) -> Iterator[SessionState]:
+    with locked_file(session_path(session_id, root)):
         state = load_state(session_id, root)
-        try:
-            yield state
-        finally:
-            save_state(state, root)
-            if fcntl is not None:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        yield state
+        save_state(state, root)
 
 def update_state(session_id: str, change: Callable[[SessionState], None], root: Path | None = None) -> SessionState:
     with locked_state(session_id, root) as state:
@@ -194,9 +199,11 @@ def update_state(session_id: str, change: Callable[[SessionState], None], root: 
         return state
 
 def save_defaults(change: Callable[[dict[str, Any]], None], root: Path | None = None) -> dict[str, Any]:
-    base = load_defaults(root)
-    change(base)
-    state = _normalize(base, "defaults")
-    result = {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall, "rules": []}
-    _atomic_write(defaults_path(root), result)
-    return result
+    with locked_file(defaults_path(root)):
+        base = load_defaults(root)
+        change(base)
+        state = _normalize(base, "defaults")
+        result = {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
+                  "recall_mode": state.recall_mode, "rules": []}
+        _atomic_write(defaults_path(root), result)
+        return result
