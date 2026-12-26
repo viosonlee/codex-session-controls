@@ -1,0 +1,192 @@
+"""Persistent, per-session VCC state."""
+from __future__ import annotations
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Callable, Iterator
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+SCHEMA = 1
+DEFAULT_KEEP = 20
+DEFAULT_REPLIES = 75
+DEFAULT_CONTEXT = 80
+DEFAULT_RULE_LIMIT = 10
+
+@dataclass
+class Compression:
+    mode: str = "native"
+    reply_threshold: int = DEFAULT_REPLIES
+    keep_replies: int = DEFAULT_KEEP
+    context_percent: int = DEFAULT_CONTEXT
+
+@dataclass
+class Rule:
+    id: int
+    text: str
+    created_at: str
+    updated_at: str
+
+@dataclass
+class SessionState:
+    schema: int = SCHEMA
+    session_id: str = ""
+    updated_at: str = ""
+    compression: Compression = field(default_factory=Compression)
+    recall: bool = True
+    rules: list[Rule] = field(default_factory=list)
+    def to_dict(self) -> dict[str, Any]:
+        value = asdict(self)
+        value["schema"] = SCHEMA
+        return value
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+def codex_home(environ: dict[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    return Path(env.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+
+def vcc_home(environ: dict[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    explicit = env.get("VCC_HOME")
+    return Path(explicit).expanduser() if explicit else codex_home(env) / "vcc"
+
+def _safe_session_id(session_id: str) -> str:
+    value = "".join(ch for ch in session_id if ch.isalnum() or ch in "._-")
+    if not value or value != session_id:
+        raise ValueError("invalid Codex session id")
+    return value
+
+def session_path(session_id: str, root: Path | None = None) -> Path:
+    return (root or vcc_home()) / "sessions" / f"{_safe_session_id(session_id)}.json"
+
+def defaults_path(root: Path | None = None) -> Path:
+    return (root or vcc_home()) / "defaults.json"
+
+def _default_dict() -> dict[str, Any]:
+    return {"schema": SCHEMA, "compression": asdict(Compression()), "recall": True, "rules": []}
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    return value if isinstance(value, dict) else None
+
+def _positive_int(value: Any, default_value: int) -> int:
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return default_value
+    return result if result > 0 else default_value
+
+def _nonnegative_int(value: Any, default_value: int) -> int:
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return default_value
+    return result if result >= 0 else default_value
+
+
+def _percent(value: Any, default_value: int) -> int:
+    return min(_positive_int(value, default_value), 100)
+
+def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
+    compression_raw = raw.get("compression")
+    if not isinstance(compression_raw, dict):
+        compression_raw = {}
+    mode = compression_raw.get("mode", "native")
+    if mode not in {"native", "replies", "context", "hybrid"}:
+        mode = "native"
+    compression = Compression(
+        mode=mode,
+        reply_threshold=_positive_int(compression_raw.get("reply_threshold"), DEFAULT_REPLIES),
+        keep_replies=_nonnegative_int(compression_raw.get("keep_replies"), DEFAULT_KEEP),
+        context_percent=_percent(compression_raw.get("context_percent"), DEFAULT_CONTEXT),
+    )
+    rules: list[Rule] = []
+    raw_rules = raw.get("rules", [])
+    if isinstance(raw_rules, list):
+        for item in raw_rules[:DEFAULT_RULE_LIMIT]:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text", "")).strip()
+            if not text:
+                continue
+            rules.append(Rule(
+                id=_positive_int(item.get("id"), len(rules) + 1),
+                text=text,
+                created_at=str(item.get("created_at") or utc_now()),
+                updated_at=str(item.get("updated_at") or item.get("created_at") or utc_now()),
+            ))
+    return SessionState(
+        schema=SCHEMA,
+        session_id=session_id,
+        updated_at=str(raw.get("updated_at") or utc_now()),
+        compression=compression,
+        recall=bool(raw.get("recall", True)),
+        rules=rules,
+    )
+
+def load_defaults(root: Path | None = None) -> dict[str, Any]:
+    state = _normalize(_read_json(defaults_path(root)) or _default_dict(), "defaults")
+    return {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall, "rules": []}
+
+def load_state(session_id: str, root: Path | None = None) -> SessionState:
+    path = session_path(session_id, root)
+    return _normalize(_read_json(path) or load_defaults(root), session_id)
+
+def _atomic_write(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+def save_state(state: SessionState, root: Path | None = None) -> None:
+    state.updated_at = utc_now()
+    _atomic_write(session_path(state.session_id, root), state.to_dict())
+
+@contextmanager
+def locked_state(session_id: str, root: Path | None = None) -> Iterator[SessionState]:
+    path = session_path(session_id, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+", encoding="utf-8") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        state = load_state(session_id, root)
+        try:
+            yield state
+        finally:
+            save_state(state, root)
+            if fcntl is not None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+def update_state(session_id: str, change: Callable[[SessionState], None], root: Path | None = None) -> SessionState:
+    with locked_state(session_id, root) as state:
+        change(state)
+        return state
+
+def save_defaults(change: Callable[[dict[str, Any]], None], root: Path | None = None) -> dict[str, Any]:
+    base = load_defaults(root)
+    change(base)
+    state = _normalize(base, "defaults")
+    result = {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall, "rules": []}
+    _atomic_write(defaults_path(root), result)
+    return result

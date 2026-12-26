@@ -1,0 +1,249 @@
+"""Parse and execute the zero-model-cost `:vcc` command."""
+from __future__ import annotations
+
+from dataclasses import asdict
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+from .state import (
+    DEFAULT_CONTEXT,
+    DEFAULT_KEEP,
+    DEFAULT_REPLIES,
+    DEFAULT_RULE_LIMIT,
+    Compression,
+    Rule,
+    SessionState,
+    load_defaults,
+    load_state,
+    save_defaults,
+    update_state,
+    utc_now,
+)
+
+COMMAND_RE = re.compile(r"^\s*(?::|/|!)vcc(?:\s+(.*?))?\s*$", re.IGNORECASE)
+
+
+class CommandError(ValueError):
+    pass
+
+
+def parse_command(prompt: str) -> str | None:
+    match = COMMAND_RE.match(prompt or "")
+    return match.group(1) or "" if match else None
+
+
+def _integer(value: str, name: str, minimum: int = 1, maximum: int | None = None) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise CommandError(f"{name} must be an integer") from exc
+    if number < minimum or (maximum is not None and number > maximum):
+        limit = f" between {minimum} and {maximum}" if maximum is not None else f" >= {minimum}"
+        raise CommandError(f"{name} must be{limit}")
+    return number
+
+
+def _nonnegative(value: str, name: str) -> int:
+    return _integer(value, name, 0)
+
+
+def _policy_from_tokens(tokens: list[str], current: Compression | None = None) -> Compression:
+    """Parse `replies 75 keep 20`, `context 80`, or `hybrid 75 80 keep 20`."""
+    if not tokens:
+        raise CommandError("missing compression mode")
+    mode = tokens[0].lower()
+    if mode == "off":
+        mode = "native"
+    if mode not in {"native", "replies", "context", "hybrid"}:
+        raise CommandError("mode must be native, replies, context, or hybrid")
+    base = current or Compression()
+    values: list[str] = []
+    keep: int | None = None
+    i = 1
+    while i < len(tokens):
+        token = tokens[i].lower()
+        if token in {"keep", "retain"}:
+            if i + 1 >= len(tokens):
+                raise CommandError("keep requires a number")
+            keep = _nonnegative(tokens[i + 1], "keep")
+            i += 2
+            continue
+        values.append(tokens[i])
+        i += 1
+    if mode == "native":
+        if values or keep is not None:
+            raise CommandError("native does not take thresholds")
+        return Compression("native", base.reply_threshold, base.keep_replies, base.context_percent)
+    if mode == "replies":
+        if len(values) > 2:
+            raise CommandError("usage: replies <count> [keep <count>]")
+        reply_threshold = _integer(values[0], "reply threshold") if values else base.reply_threshold
+        if len(values) == 2:
+            if keep is not None:
+                raise CommandError("keep was specified twice")
+            keep = _nonnegative(values[1], "keep")
+        return Compression("replies", reply_threshold, keep if keep is not None else base.keep_replies, base.context_percent)
+    if mode == "context":
+        if len(values) > 1:
+            raise CommandError("usage: context <percent>")
+        context_percent = _integer(values[0], "context percent", 1, 100) if values else base.context_percent
+        if keep is not None:
+            raise CommandError("context does not take keep")
+        return Compression("context", base.reply_threshold, base.keep_replies, context_percent)
+    if len(values) > 3:
+        raise CommandError("usage: hybrid <replies> <context> [keep <count>]")
+    reply_threshold = _integer(values[0], "reply threshold") if values else base.reply_threshold
+    context_percent = _integer(values[1], "context percent", 1, 100) if len(values) > 1 else base.context_percent
+    if len(values) == 3:
+        if keep is not None:
+            raise CommandError("keep was specified twice")
+        keep = _nonnegative(values[2], "keep")
+    return Compression("hybrid", reply_threshold, keep if keep is not None else base.keep_replies, context_percent)
+
+
+def _set_policy(state: SessionState, policy: Compression) -> None:
+    state.compression = policy
+
+
+def _format_compression(compression: Compression) -> str:
+    mode = compression.mode
+    if mode == "native":
+        return "native (Codex controls compaction)"
+    if mode == "replies":
+        return f"replies (every {compression.reply_threshold}; keep {compression.keep_replies})"
+    if mode == "context":
+        return f"context (at {compression.context_percent}%)"
+    return f"hybrid (every {compression.reply_threshold} or {compression.context_percent}%; keep {compression.keep_replies})"
+
+
+def format_status(state: SessionState, *, prefix: str = "") -> str:
+    lines = [
+        f"{prefix}session: {state.session_id}",
+        f"{prefix}compression: {_format_compression(state.compression)}",
+        f"{prefix}recall: {'on' if state.recall else 'off'}",
+        f"{prefix}rules: {len(state.rules)}/{DEFAULT_RULE_LIMIT}",
+    ]
+    for rule in state.rules:
+        lines.append(f"{prefix}  {rule.id}. {rule.text}")
+    return "\n".join(lines)
+
+
+def _format_defaults(root: Path | None) -> str:
+    raw = load_defaults(root)
+    compression = Compression(**raw["compression"])
+    return f"defaults: compression {_format_compression(compression)}; recall {'on' if raw.get('recall', True) else 'off'}"
+
+
+def _reset_state(state: SessionState, root: Path | None) -> None:
+    raw = load_defaults(root)
+    state.compression = Compression(**raw["compression"])
+    state.recall = bool(raw.get("recall", True))
+    state.rules = []
+
+
+def _rule_command(state: SessionState, tokens: list[str]) -> str:
+    if not tokens or tokens[0].lower() == "list":
+        if not state.rules:
+            return "rules: empty"
+        return "\n".join(f"{rule.id}. {rule.text}" for rule in state.rules)
+    action = tokens[0].lower()
+    if action == "add":
+        text = " ".join(tokens[1:]).strip()
+        if not text:
+            raise CommandError("usage: rule add <text>")
+        if len(state.rules) >= DEFAULT_RULE_LIMIT:
+            raise CommandError(f"rule limit reached ({DEFAULT_RULE_LIMIT})")
+        now = utc_now()
+        next_id = max((rule.id for rule in state.rules), default=0) + 1
+        state.rules.append(Rule(next_id, text, now, now))
+        return f"rule {next_id} added"
+    if action in {"edit", "update"}:
+        if len(tokens) < 3:
+            raise CommandError("usage: rule edit <id> <text>")
+        rule_id = _integer(tokens[1], "rule id")
+        text = " ".join(tokens[2:]).strip()
+        for rule in state.rules:
+            if rule.id == rule_id:
+                if not text:
+                    raise CommandError("rule text cannot be empty")
+                rule.text = text
+                rule.updated_at = utc_now()
+                return f"rule {rule_id} updated"
+        raise CommandError(f"rule {rule_id} not found")
+    if action in {"remove", "delete"}:
+        if len(tokens) != 2:
+            raise CommandError("usage: rule remove <id>")
+        rule_id = _integer(tokens[1], "rule id")
+        before = len(state.rules)
+        state.rules[:] = [rule for rule in state.rules if rule.id != rule_id]
+        if len(state.rules) == before:
+            raise CommandError(f"rule {rule_id} not found")
+        return f"rule {rule_id} removed"
+    if action == "clear":
+        state.rules.clear()
+        return "rules cleared"
+    raise CommandError("rule action must be add, list, edit, remove, or clear")
+
+
+def _default_command(tokens: list[str], root: Path | None) -> str:
+    if not tokens:
+        return _format_defaults(root)
+    if tokens[0].lower() == "reset":
+        save_defaults(lambda value: value.update({"compression": asdict(Compression()), "recall": True}), root)
+        return "defaults reset"
+    raw = load_defaults(root)
+    current = Compression(**raw["compression"])
+    policy = _policy_from_tokens(tokens, current)
+    save_defaults(lambda value: value.update({"compression": asdict(policy)}), root)
+    return f"defaults updated: {_format_compression(policy)}"
+
+
+def execute_command(session_id: str, argline: str, root: Path | None = None) -> str:
+    try:
+        tokens = shlex.split(argline, posix=True) if argline.strip() else ["status"]
+    except ValueError as exc:
+        raise CommandError(f"invalid quoting: {exc}") from exc
+    if not tokens:
+        tokens = ["status"]
+    action = tokens[0].lower()
+
+    if action in {"help", "?"}:
+        return (
+            "commands: status | on [replies] | off/native | replies N [keep M] | "
+            "context P | hybrid N P [keep M] | reset | recall on/off | "
+            "rule add/list/edit/remove/clear | default ..."
+        )
+    if action == "default":
+        return _default_command(tokens[1:], root)
+
+    if action.isdigit():
+        tokens = ["replies", *tokens]
+        action = "replies"
+    if action == "on":
+        tokens = ["replies", *tokens[1:]]
+        action = "replies"
+    if action in {"off", "native", "replies", "context", "hybrid"}:
+        def change(state: SessionState) -> None:
+            state.compression = _policy_from_tokens(tokens, state.compression)
+        state = update_state(session_id, change, root)
+        return f"compression updated: {_format_compression(state.compression)}"
+    if action == "status":
+        return format_status(load_state(session_id, root), prefix="")
+    if action == "reset":
+        state = update_state(session_id, lambda current: _reset_state(current, root), root)
+        return f"session reset\n{format_status(state)}"
+    if action == "recall":
+        if len(tokens) != 2 or tokens[1].lower() not in {"on", "off"}:
+            raise CommandError("usage: recall on|off")
+        state = update_state(session_id, lambda current: setattr(current, "recall", tokens[1].lower() == "on"), root)
+        return f"recall {'on' if state.recall else 'off'}"
+    if action == "rule":
+        result: str = ""
+        def change(state: SessionState) -> None:
+            nonlocal result
+            result = _rule_command(state, tokens[1:])
+        update_state(session_id, change, root)
+        return result
+    raise CommandError(f"unknown command '{tokens[0]}'; use :vcc help")

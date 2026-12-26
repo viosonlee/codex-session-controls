@@ -1,0 +1,118 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from codex_vcc.commands import CommandError, execute_command, parse_command
+from codex_vcc.install import install, uninstall
+from codex_vcc.state import load_state, session_path
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_parser_accepts_colon_slash_and_bang(self):
+        self.assertEqual(parse_command(":vcc replies 75"), "replies 75")
+        self.assertEqual(parse_command(" /VCC status "), "status")
+        self.assertEqual(parse_command("!vcc on"), "on")
+        self.assertIsNone(parse_command("please use vcc"))
+
+    def test_sessions_are_isolated(self):
+        execute_command("a", "replies 75 keep 0", self.root)
+        execute_command("a", "rule add use Chinese", self.root)
+        execute_command("b", "context 80", self.root)
+        a = load_state("a", self.root)
+        b = load_state("b", self.root)
+        self.assertEqual(a.compression.mode, "replies")
+        self.assertEqual(a.compression.keep_replies, 0)
+        self.assertEqual(len(a.rules), 1)
+        self.assertEqual(b.compression.mode, "context")
+        self.assertEqual(len(b.rules), 0)
+        self.assertNotEqual(session_path("a", self.root), session_path("b", self.root))
+
+    def test_rule_limit_and_updates(self):
+        for i in range(10):
+            execute_command("a", f"rule add rule-{i}", self.root)
+        with self.assertRaises(CommandError):
+            execute_command("a", "rule add overflow", self.root)
+        execute_command("a", "rule edit 2 changed text", self.root)
+        execute_command("a", "rule remove 1", self.root)
+        state = load_state("a", self.root)
+        self.assertEqual(len(state.rules), 9)
+        self.assertEqual(next(rule for rule in state.rules if rule.id == 2).text, "changed text")
+
+    def test_defaults_apply_only_to_new_sessions(self):
+        execute_command("a", "replies 10", self.root)
+        execute_command("x", "default context 90", self.root)
+        self.assertEqual(load_state("new", self.root).compression.context_percent, 90)
+        self.assertEqual(load_state("new", self.root).compression.mode, "context")
+        self.assertEqual(load_state("a", self.root).compression.reply_threshold, 10)
+
+    def test_reset_uses_defaults(self):
+        execute_command("x", "default replies 100 keep 30", self.root)
+        execute_command("a", "replies 10", self.root)
+        execute_command("a", "rule add keep this", self.root)
+        result = execute_command("a", "reset", self.root)
+        self.assertIn("every 100", result)
+        self.assertEqual(load_state("a", self.root).compression.reply_threshold, 100)
+        self.assertEqual(load_state("a", self.root).rules, [])
+
+
+class HookTests(unittest.TestCase):
+    def test_hook_blocks_only_vcc_commands(self):
+        root = Path(tempfile.mkdtemp())
+        try:
+            env = os.environ.copy()
+            env["VCC_HOME"] = str(root)
+            hook = Path(__file__).parents[1] / "codex_vcc" / "hook.py"
+            def run(prompt):
+                process = subprocess.run(
+                    [sys.executable, str(hook)],
+                    input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "sid-a", "prompt": prompt}),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                return json.loads(process.stdout)
+            self.assertEqual(run("ordinary prompt"), {})
+            result = run(":vcc replies 75 keep 20")
+            self.assertEqual(result["decision"], "block")
+            self.assertIn("every 75", result["reason"])
+            self.assertEqual(load_state("sid-a", root).compression.reply_threshold, 75)
+        finally:
+            import shutil
+            shutil.rmtree(root)
+
+
+class InstallTests(unittest.TestCase):
+    def test_install_merges_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = home / "hooks.json"
+            path.write_text(json.dumps({"description": "keep me", "hooks": {"Stop": [{"hooks": []}]}}))
+            first_path, changed = install(home)
+            self.assertTrue(changed)
+            self.assertEqual(first_path, path)
+            data = json.loads(path.read_text())
+            self.assertEqual(data["description"], "keep me")
+            self.assertEqual(len(data["hooks"]["UserPromptSubmit"]), 1)
+            command = data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            self.assertTrue(command.endswith("codex_vcc/hook.py"))
+            self.assertNotIn("install.py/hook.py", command)
+            self.assertFalse(install(home)[1])
+            self.assertTrue(uninstall(home)[1])
+            self.assertFalse(uninstall(home)[1])
+            self.assertNotIn("UserPromptSubmit", json.loads(path.read_text())["hooks"])
+
+
+if __name__ == "__main__":
+    unittest.main()
