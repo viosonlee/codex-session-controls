@@ -9,9 +9,10 @@ import sys
 
 
 def main() -> int:
-    # Ordinary prompts exit before importing JSON, pathlib, or VCC state code.
+    # Ordinary prompts exit before importing JSON or command handling code.
     raw = sys.stdin.buffer.read()
-    if b'vcc' not in raw.lower():
+    lowered = raw.lower()
+    if not any(marker in lowered for marker in (b":cs", b"/cs", b"!cs", b":vcc", b"/vcc", b"!vcc")):
         print("{}")
         return 0
 
@@ -22,8 +23,8 @@ def main() -> int:
     if __package__ in {None, ""}:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-    from codex_vcc.commands import CommandError, execute_command, parse_command
-    from codex_vcc.state import vcc_home
+    from codex_session_controls.commands import CommandError, execute_command, parse_command
+    from codex_session_controls.state import session_controls_home
 
     try:
         event = json.loads(raw.decode("utf-8"))
@@ -40,13 +41,13 @@ def main() -> int:
         return 0
     session_id = str(event.get("session_id") or "").strip()
     if not session_id:
-        print(json.dumps({"decision": "block", "reason": "[vcc] missing Codex session id"}))
+        print(json.dumps({"decision": "block", "reason": "[cs] missing Codex session id"}))
         return 0
     try:
-        message = execute_command(session_id, argline, vcc_home())
+        message = execute_command(session_id, argline, session_controls_home())
     except (CommandError, ValueError, OSError) as exc:
         message = f"error: {exc}"
-    print(json.dumps({"decision": "block", "reason": f"[vcc] {message}"}, ensure_ascii=False))
+    print(json.dumps({"decision": "block", "reason": f"[cs] {message}"}, ensure_ascii=False))
     return 0
 
 

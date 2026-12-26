@@ -1,4 +1,4 @@
-"""Install the VCC UserPromptSubmit hook without clobbering other hooks."""
+"""Install the Codex Session Controls UserPromptSubmit hook without clobbering other hooks."""
 from __future__ import annotations
 
 import json
@@ -67,7 +67,7 @@ def install(home: Path | None = None) -> tuple[Path, bool]:
         handlers = group.get("hooks", []) if isinstance(group, dict) else []
         if any(_is_ours(item) for item in handlers):
             return path, False
-    groups.append({"hooks": [{"type": "command", "command": hook_command(), "statusMessage": "Applying VCC command"}]})
+    groups.append({"hooks": [{"type": "command", "command": hook_command(), "statusMessage": "Applying session-controls command"}]})
     _write(path, data)
     return path, True
 

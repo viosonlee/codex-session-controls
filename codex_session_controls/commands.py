@@ -1,4 +1,4 @@
-"""Parse and execute the zero-model-cost `:vcc` command."""
+"""Parse and execute the zero-model-cost `:cs` command."""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -22,7 +22,10 @@ from .state import (
     utc_now,
 )
 
-COMMAND_RE = re.compile(r"^\s*(?::|/|!)vcc(?:\s+(.*?))?\s*$", re.IGNORECASE)
+from .update import UpdateError, update_project
+
+COMMAND_RE = re.compile(r"^\s*(?::|/|!)(?:cs|vcc)(?:\s+(.*?))?\s*$", re.IGNORECASE)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class CommandError(ValueError):
@@ -210,13 +213,31 @@ def execute_command(session_id: str, argline: str, root: Path | None = None) -> 
     action = tokens[0].lower()
 
     if action in {"help", "?"}:
-        return (
-            "commands: status | on [replies] | off/native | replies N [keep M] | "
-            "context P | hybrid N P [keep M] | reset | recall on/off | "
-            "rule add/list/edit/remove/clear | default ..."
-        )
+        return "\n".join([
+            ":cs or :cs status — show this session's settings",
+            ":cs on [replies] — enable reply-count mode",
+            ":cs off or :cs native — use Codex native compaction",
+            ":cs replies N [keep M] — set reply threshold and retained-reply target",
+            ":cs context P — set context percentage threshold (1-100)",
+            ":cs hybrid N P [keep M] — use reply or context threshold",
+            ":cs reset — restore defaults for this session",
+            ":cs recall on|off — toggle this session's recall setting",
+            ":cs rule add TEXT | list | edit ID TEXT | remove ID | clear",
+            ":cs default — show defaults; default MODE ... to change; default reset to restore",
+            ":cs update [--check] — fetch and fast-forward from origin without overwriting local changes",
+            ":cs help — show this help",
+            "Note: replies/context/hybrid settings are stored, but automatic custom compaction is not connected yet.",
+            "The old :vcc prefix remains available as an alias.",
+        ])
     if action == "default":
         return _default_command(tokens[1:], root)
+    if action == "update":
+        if len(tokens) > 2 or (len(tokens) == 2 and tokens[1] != "--check"):
+            raise CommandError("usage: :cs update [--check]")
+        try:
+            return update_project(PROJECT_ROOT, check_only=len(tokens) == 2)
+        except UpdateError as exc:
+            raise CommandError(str(exc)) from exc
 
     if action.isdigit():
         tokens = ["replies", *tokens]
@@ -246,4 +267,4 @@ def execute_command(session_id: str, argline: str, root: Path | None = None) -> 
             result = _rule_command(state, tokens[1:])
         update_state(session_id, change, root)
         return result
-    raise CommandError(f"unknown command '{tokens[0]}'; use :vcc help")
+    raise CommandError(f"unknown command '{tokens[0]}'; use :cs help")

@@ -1,4 +1,4 @@
-"""Persistent, per-session VCC state."""
+"""Persistent per-Codex-session settings."""
 from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -53,10 +53,20 @@ def codex_home(environ: dict[str, str] | None = None) -> Path:
     env = os.environ if environ is None else environ
     return Path(env.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
 
-def vcc_home(environ: dict[str, str] | None = None) -> Path:
+def session_controls_home(environ: dict[str, str] | None = None) -> Path:
     env = os.environ if environ is None else environ
-    explicit = env.get("VCC_HOME")
-    return Path(explicit).expanduser() if explicit else codex_home(env) / "vcc"
+    explicit = env.get("CODEX_SESSION_CONTROLS_HOME") or env.get("VCC_HOME")
+    if explicit:
+        return Path(explicit).expanduser()
+    home = codex_home(env)
+    current = home / "session-controls"
+    legacy = home / "vcc"
+    return legacy if legacy.exists() and not current.exists() else current
+
+
+# Kept for compatibility with early local builds.
+def vcc_home(environ: dict[str, str] | None = None) -> Path:
+    return session_controls_home(environ)
 
 def _safe_session_id(session_id: str) -> str:
     value = "".join(ch for ch in session_id if ch.isalnum() or ch in "._-")
@@ -65,10 +75,10 @@ def _safe_session_id(session_id: str) -> str:
     return value
 
 def session_path(session_id: str, root: Path | None = None) -> Path:
-    return (root or vcc_home()) / "sessions" / f"{_safe_session_id(session_id)}.json"
+    return (root or session_controls_home()) / "sessions" / f"{_safe_session_id(session_id)}.json"
 
 def defaults_path(root: Path | None = None) -> Path:
-    return (root or vcc_home()) / "defaults.json"
+    return (root or session_controls_home()) / "defaults.json"
 
 def _default_dict() -> dict[str, Any]:
     return {"schema": SCHEMA, "compression": asdict(Compression()), "recall": True, "rules": []}

@@ -6,9 +6,9 @@ import sys
 import tempfile
 import unittest
 
-from codex_vcc.commands import CommandError, execute_command, parse_command
-from codex_vcc.install import install, uninstall
-from codex_vcc.state import load_state, session_path
+from codex_session_controls.commands import CommandError, execute_command, parse_command
+from codex_session_controls.install import install, uninstall
+from codex_session_controls.state import load_state, session_controls_home, session_path
 
 
 class CommandTests(unittest.TestCase):
@@ -20,10 +20,21 @@ class CommandTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_parser_accepts_colon_slash_and_bang(self):
+        self.assertEqual(parse_command(":cs replies 75"), "replies 75")
+        self.assertEqual(parse_command(" /CS status "), "status")
+        self.assertEqual(parse_command("!cs on"), "on")
         self.assertEqual(parse_command(":vcc replies 75"), "replies 75")
         self.assertEqual(parse_command(" /VCC status "), "status")
         self.assertEqual(parse_command("!vcc on"), "on")
-        self.assertIsNone(parse_command("please use vcc"))
+        self.assertIsNone(parse_command("please use cs"))
+
+    def test_help_is_multiline_and_default_command_works(self):
+        help_text = execute_command("a", "help", self.root)
+        self.assertIn("\n", help_text)
+        self.assertNotIn(r"\n", help_text)
+        self.assertIn(":cs update", help_text)
+        self.assertIn("The old :vcc prefix", help_text)
+        self.assertIn("defaults updated", execute_command("a", "default context 90", self.root))
 
     def test_sessions_are_isolated(self):
         execute_command("a", "replies 75 keep 0", self.root)
@@ -67,12 +78,12 @@ class CommandTests(unittest.TestCase):
 
 
 class HookTests(unittest.TestCase):
-    def test_hook_blocks_only_vcc_commands(self):
+    def test_hook_blocks_only_session_controls_commands(self):
         root = Path(tempfile.mkdtemp())
         try:
             env = os.environ.copy()
-            env["VCC_HOME"] = str(root)
-            hook = Path(__file__).parents[1] / "codex_vcc" / "hook.py"
+            env["CODEX_SESSION_CONTROLS_HOME"] = str(root)
+            hook = Path(__file__).parents[1] / "codex_session_controls" / "hook.py"
             def run(prompt):
                 process = subprocess.run(
                     [sys.executable, str(hook)],
@@ -84,13 +95,34 @@ class HookTests(unittest.TestCase):
                 )
                 return json.loads(process.stdout)
             self.assertEqual(run("ordinary prompt"), {})
-            result = run(":vcc replies 75 keep 20")
+            result = run(":cs replies 75 keep 20")
             self.assertEqual(result["decision"], "block")
             self.assertIn("every 75", result["reason"])
             self.assertEqual(load_state("sid-a", root).compression.reply_threshold, 75)
+            old_alias = run(":vcc status")
+            self.assertEqual(old_alias["decision"], "block")
+            self.assertIn("session: sid-a", old_alias["reason"])
         finally:
             import shutil
             shutil.rmtree(root)
+
+
+class StatePathTests(unittest.TestCase):
+    def test_default_and_legacy_state_directory_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            env = {"CODEX_HOME": str(home)}
+            self.assertEqual(session_controls_home(env), home / "session-controls")
+            legacy = home / "vcc"
+            legacy.mkdir()
+            self.assertEqual(session_controls_home(env), legacy)
+            (home / "session-controls").mkdir()
+            self.assertEqual(session_controls_home(env), home / "session-controls")
+
+    def test_explicit_state_directory_takes_precedence(self):
+        override = Path("/tmp/csc-state-override")
+        self.assertEqual(session_controls_home({"CODEX_SESSION_CONTROLS_HOME": str(override)}), override)
+        self.assertEqual(session_controls_home({"VCC_HOME": str(override)}), override)
 
 
 class InstallTests(unittest.TestCase):
@@ -106,7 +138,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(data["description"], "keep me")
             self.assertEqual(len(data["hooks"]["UserPromptSubmit"]), 1)
             command = data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-            self.assertTrue(command.endswith("codex_vcc/hook.py"))
+            self.assertTrue(command.endswith("codex_session_controls/hook.py"))
             self.assertNotIn("install.py/hook.py", command)
             self.assertFalse(install(home)[1])
             self.assertTrue(uninstall(home)[1])

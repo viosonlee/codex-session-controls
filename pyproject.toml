@@ -1,12 +1,12 @@
 [project]
-name = "codex-vcc"
+name = "codex-session-controls"
 version = "0.1.0"
-description = "Per-session VCC controls for Codex via hooks"
+description = "Per-session controls for Codex via hooks"
 requires-python = ">=3.10"
 readme = "README.md"
 
 [project.scripts]
-vcc = "codex_vcc.cli:main"
+codex-session-controls = "codex_session_controls.cli:main"
 
 [build-system]
 requires = ["setuptools>=61"]
