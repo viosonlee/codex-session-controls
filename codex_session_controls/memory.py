@@ -11,6 +11,7 @@ import sqlite3
 from typing import Iterator, NamedTuple
 
 from .handoff import marked
+from .redaction import redact, redact_fields
 from .state import Compression, session_path, utc_now
 
 
@@ -348,19 +349,19 @@ class Memory:
         if snapshot is None and baseline is None:
             snapshot = self.db.execute("SELECT * FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
 
-        def safe(item: dict) -> dict:
-            return {key: _redact(str(value)) if isinstance(value, str) else value
-                    for key, value in item.items()}
+        def evidence(row: sqlite3.Row, label: str = '') -> dict:
+            # Mask before excerpting: a cutoff can split a recognizable credential.
+            return record(row, label=label, for_handoff=True)
 
         if baseline is not None:
             refs, rows = self._handoff_window(baseline, snapshot['boundary'] if snapshot else 2**63-1)
-            recent = [safe(record(row)) for row in rows]
+            recent = [evidence(row) for row in rows]
         else:
             try:
                 refs = json.loads(snapshot['highlights']) if snapshot else {}
             except (TypeError, ValueError):
                 refs = {}
-            recent = [safe(record(row)) for row in reversed(self.recent(12))]
+            recent = [evidence(row) for row in reversed(self.recent(12))]
 
         highlighted: dict[str, dict] = {}
         if isinstance(refs, dict):
@@ -369,7 +370,7 @@ class Memory:
                     row = self.db.execute("""SELECT * FROM messages WHERE id=?
                         AND body IS NOT NULL AND replaced_by IS NULL""", (key,)).fetchone()
                     if row:
-                        highlighted[str(label)] = safe(record(row, label=str(label)))
+                        highlighted[str(label)] = evidence(row, label=str(label))
 
         latest_user = latest_assistant = None
         if baseline is None:
@@ -384,19 +385,17 @@ class Memory:
         if baseline is None and root is not None and scope != "session":
             try:
                 with open_memory(shared_path(scope, root, cwd or Path(self.meta.get("cwd") or Path.cwd()))) as shared:
-                    shared_notes = [safe(record(row)) for row in reversed(shared.recent(8))]
+                    shared_notes = [evidence(row) for row in reversed(shared.recent(8))]
             except (OSError, sqlite3.Error):
                 shared_notes = []
         stats = self.handoff_turn_stats()
         recall_mode = getattr(state, "recall_mode", "auto")
         recall_enabled = bool(getattr(state, "recall", True))
-        keyword_text = " ".join(item.get("text", "") for item in recent if isinstance(item, dict))
         recall = {
             "enabled": recall_enabled,
             "mode": recall_mode,
             "scope": getattr(state, "scope", "session"),
             "old_session_id": getattr(state, "session_id", ""),
-            "keywords": list(dict.fromkeys(terms(keyword_text)))[:20],
             "commands": [f":cs scope {getattr(state, 'scope', 'session')}",
                          f":cs recall {recall_mode if recall_enabled else 'off'}"],
         }
@@ -405,15 +404,15 @@ class Memory:
             "cwd": self.meta.get("cwd"),
             "snapshot_id": snapshot['id'] if snapshot else snapshot_id,
             "created_at": utc_now(),
-            "goal": highlighted.get("goal") or (safe(record(latest_user, label="goal")) if latest_user else None),
-            "latest_request": highlighted.get("latest request") or (safe(record(latest_user, label="latest request")) if latest_user else None),
-            "progress": highlighted.get("progress") or (safe(record(latest_assistant, label="progress")) if latest_assistant else None),
+            "goal": highlighted.get("goal") or (evidence(latest_user, label="goal") if latest_user else None),
+            "latest_request": highlighted.get("latest request") or (evidence(latest_user, label="latest request") if latest_user else None),
+            "progress": highlighted.get("progress") or (evidence(latest_assistant, label="progress") if latest_assistant else None),
             "decisions": highlighted.get("decision"),
             "constraints": highlighted.get("constraint"),
             "pending": highlighted.get("pending"),
             "recent_messages": recent,
             "shared_notes": shared_notes,
-            "rules": [safe({'id': rule.id, 'text': rule.text}) for rule in getattr(state, 'rules', [])],
+            "rules": [{'id': rule.id, 'text': rule.text} for rule in getattr(state, 'rules', [])],
             "turn_count": stats.epoch_turns,
             "turn_count_quality": stats.quality,
             "usage": {
@@ -426,7 +425,12 @@ class Memory:
         }
         if baseline is not None:
             material['reset_after_message_id'] = baseline
-        return _bound_material(material)
+        return _bound_material(_prepare_handoff(material))
+
+    def frozen_handoff_material(self) -> dict | None:
+        """Recheck evidence frozen by older versions before exporting it."""
+        material = self.meta.get('handoff_material')
+        return _prepare_handoff(material) if isinstance(material, dict) else None
 
     def restore(self, key: int | None = None) -> list[dict]:
         if key is None:
@@ -448,22 +452,21 @@ class Memory:
         return result
 
 
-def record(row: sqlite3.Row, query: str = "", label: str = "") -> dict:
+def record(row: sqlite3.Row, query: str = "", label: str = "", *, for_handoff: bool = False) -> dict:
+    body = redact(row['body']) if for_handoff else row['body']
     return {"id": row['id'], "role": row['role'], "time": row['created'], "label": label or row['label'],
-            "text": excerpt(row['body'], query)}
+            "text": excerpt(body, query)}
 
 
-_SECRET_PATTERNS = (
-    re.compile(r"\b(?:sk|rk|pk|ghp|github_pat|xox[baprs]|AIza)[-_][A-Za-z0-9._-]{12,}\b", re.I),
-    re.compile(r"(?i)\b(?:password|passwd|secret|token|api[_ -]?key)\s*[:=]\s*[^\s,;]+"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.I),
-)
-
-
-def _redact(value: str) -> str:
-    for pattern in _SECRET_PATTERNS:
-        value = pattern.sub("[REDACTED]", value)
-    return value
+def _prepare_handoff(material: dict) -> dict:
+    clean = redact_fields(material)
+    recall = clean.get('recall')
+    # Once tokenized, a value has lost its key and cannot be masked reliably.
+    # Keep already-safe frozen keywords even if the message window was trimmed.
+    if isinstance(recall, dict) and ('keywords' not in recall or clean != material):
+        text = ' '.join(row['text'] for row in clean.get('recent_messages', []))
+        recall['keywords'] = list(dict.fromkeys(terms(text)))[:20]
+    return clean
 
 
 def _bound_material(material: dict, limit: int = 8000) -> dict:

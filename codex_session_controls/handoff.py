@@ -9,6 +9,8 @@ import re
 import tempfile
 from typing import Any
 
+from .redaction import redact
+
 START_MARKER = "<!-- CS_SESSION_HANDOFF:v1 -->"
 END_MARKER = "<!-- /CS_SESSION_HANDOFF -->"
 SECTIONS = (
@@ -17,18 +19,6 @@ SECTIONS = (
 )
 HEADINGS = tuple(f"## {i}. {name}" for i, name in enumerate(SECTIONS, 1))
 PROGRESS = ("### 已完成", "### 进行中", "### 未开始")
-_SECRET_PATTERNS = (
-    re.compile(r"\b(?:sk|rk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9._-]{12,}\b", re.I),
-    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.I),
-    re.compile(r"""(?i)\b(?:\w+_)?(?:password|passwd|secret|token|api[_ -]?key)["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)"""),
-)
-
-
-def redact(value: str) -> str:
-    for pattern in _SECRET_PATTERNS:
-        value = pattern.sub("[REDACTED]", value)
-    return value
 
 
 def marked(value: str | None) -> bool:
@@ -273,4 +263,4 @@ def read_handoff(root: Path, session_id: str, meta: dict) -> str | None:
             or header.get("epoch") != str(meta["handoff_epoch"])):
         return None
     final = data.partition("\n## final_assistant_handoff\n")[2].strip()
-    return final if marked(final) else None
+    return redact(final) if marked(final) else None

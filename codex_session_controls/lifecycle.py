@@ -78,7 +78,7 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
         recall = memory.meta.get('handoff_material', {}).get('recall')
         if message and is_handoff_output(message, recall):
             snapshot_id = memory.meta.get('handoff_snapshot_id')
-            material = memory.meta.get('handoff_material')
+            material = memory.frozen_handoff_material()
             if not isinstance(material, dict):
                 return _manual_required(memory, 'missing frozen handoff material')
             created = utc_now()

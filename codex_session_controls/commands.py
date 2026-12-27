@@ -279,10 +279,12 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                         handoff_epoch_started_at=utc_now(), handoff_turn_baseline=total,
                         handoff_attempts=0, handoff_token_rearm_pending=state.handoff.enabled)
         elif action == 'show':
-            saved = read_handoff(root, session_id, meta)
-            if saved:
-                return saved
-            material = meta.get('handoff_material')
+            material = memory.frozen_handoff_material()
+            # A legacy final may repeat unlabelled keywords from unsafe evidence.
+            if material == meta.get('handoff_material'):
+                saved = read_handoff(root, session_id, meta)
+                if saved:
+                    return saved
             if not isinstance(material, dict):
                 material = memory.handoff_material(meta.get('handoff_snapshot_id'), state, root,
                                                    cwd=cwd or Path.cwd())

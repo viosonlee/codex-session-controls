@@ -139,6 +139,9 @@ python3 -m codex_session_controls.cli benchmark
   Each excerpt is limited to 360 characters. Injection prioritizes rules and
   uses at most 7,500 UTF-8 bytes per event, scaling down history as context fills.
   Use `memory show ID` to inspect a complete message in the selected scope.
+- Handoff evidence is masked before keyword extraction and export. This is
+  best effort, not a secret scanner. Review the result before sharing. The
+  original journal, rules and previously written files are not rewritten.
 - Handoff defaults to a 250,000-token threshold and a 100-turn threshold. It
   reserves 12,000 tokens and one turn for the final response. The first `Stop`
   near either limit returns a continuation instruction. The next `Stop`

@@ -1,0 +1,33 @@
+"""Best-effort masking for handoff evidence and assistant output, not the journal."""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+
+_SECRET_PATTERNS = (
+    re.compile(r"\b(?:sk|rk|pk|ghp|github_pat|xox[baprs]|AIza)[-_][A-Za-z0-9._-]{12,}\b", re.I),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.I),
+    # Include prefixed keys and quoted values with spaces or escaped quotes.
+    # A legacy excerpt may end before the closing quote.
+    re.compile(r'''(?<!\w)["']?(?:\w+_)?(?:password|passwd|secret|token|api[_ -]?key)["']?\s*[:=]\s*'''
+               r'''(?:"(?:\\.|[^"\\\n])*(?:"|$)|'(?:\\.|[^'\\\n])*(?:'|$)|[^\s,;]+)''', re.I | re.M),
+)
+
+
+def redact(value: str) -> str:
+    for pattern in _SECRET_PATTERNS:
+        value = pattern.sub("[REDACTED]", value)
+    return value
+
+
+def redact_fields(value: Any) -> Any:
+    """Mask strings before JSON encoding, without modifying the source object."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [redact_fields(item) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_fields(item) for key, item in value.items()}
+    return value
