@@ -25,7 +25,8 @@ def dispatch(event: dict) -> dict:
             raise ValueError('missing Codex session id')
         if args is None:
             return handle(dict(event, session_id=sid), session_controls_home())
-        message = execute_command(sid, args, session_controls_home(), cwd=Path(event.get('cwd') or Path.cwd()))
+        message = execute_command(sid, args, session_controls_home(), cwd=Path(event.get('cwd') or Path.cwd()),
+                                  transcript_path=event.get('transcript_path'))
     except (CommandError, ValueError, TypeError, AttributeError, OverflowError, OSError, RuntimeError, sqlite3.Error) as exc:
         if args is None:
             print(f'[cs] {name}: {exc}', file=sys.stderr)

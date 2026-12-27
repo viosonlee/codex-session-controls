@@ -13,11 +13,16 @@ try:
 except ImportError:
     fcntl = None
 
-SCHEMA = 2
+SCHEMA = 4
 DEFAULT_KEEP = 20
 DEFAULT_REPLIES = 75
 DEFAULT_CONTEXT = 80
 DEFAULT_RULE_LIMIT = 10
+DEFAULT_HANDOFF_TOKEN_THRESHOLD = 250_000
+DEFAULT_HANDOFF_TURN_THRESHOLD = 100
+DEFAULT_HANDOFF_RESERVE_TOKENS = 12_000
+DEFAULT_HANDOFF_RESERVE_TURNS = 1
+DEFAULT_HANDOFF_MAX_ATTEMPTS = 1
 
 @dataclass
 class Compression:
@@ -25,6 +30,28 @@ class Compression:
     reply_threshold: int = DEFAULT_REPLIES
     keep_replies: int = DEFAULT_KEEP
     context_percent: int = DEFAULT_CONTEXT
+
+
+@dataclass
+class HandoffPolicy:
+    """Policy for producing one final, copyable session handoff."""
+
+    enabled: bool = False
+    token_threshold: int = DEFAULT_HANDOFF_TOKEN_THRESHOLD
+    turn_threshold: int = DEFAULT_HANDOFF_TURN_THRESHOLD
+    reserve_tokens: int = DEFAULT_HANDOFF_RESERVE_TOKENS
+    reserve_turns: int = DEFAULT_HANDOFF_RESERVE_TURNS
+    max_attempts: int = DEFAULT_HANDOFF_MAX_ATTEMPTS
+
+    def token_cutoff(self, window: int | None) -> int:
+        limit = self.token_threshold
+        if isinstance(window, int) and window > 0:
+            limit = min(limit, window)
+        return max(1, limit - self.reserve_tokens)
+
+    @property
+    def turn_cutoff(self) -> int:
+        return max(1, self.turn_threshold - self.reserve_turns)
 
 @dataclass
 class Rule:
@@ -39,6 +66,7 @@ class SessionState:
     session_id: str = ""
     updated_at: str = ""
     compression: Compression = field(default_factory=Compression)
+    handoff: HandoffPolicy = field(default_factory=HandoffPolicy)
     recall: bool = True
     rules: list[Rule] = field(default_factory=list)
     recall_mode: str = "auto"
@@ -107,6 +135,18 @@ def _nonnegative_int(value: Any, default_value: int) -> int:
     return result if result >= 0 else default_value
 
 
+def _bool(value: Any, default_value: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "on", "1"}:
+            return True
+        if lowered in {"false", "no", "off", "0"}:
+            return False
+    return default_value
+
+
 def _percent(value: Any, default_value: int) -> int:
     return min(_positive_int(value, default_value), 100)
 
@@ -122,6 +162,20 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
         reply_threshold=_positive_int(compression_raw.get("reply_threshold"), DEFAULT_REPLIES),
         keep_replies=_nonnegative_int(compression_raw.get("keep_replies"), DEFAULT_KEEP),
         context_percent=_percent(compression_raw.get("context_percent"), DEFAULT_CONTEXT),
+    )
+    handoff_raw = raw.get("handoff")
+    if not isinstance(handoff_raw, dict):
+        handoff_raw = {}
+    handoff_enabled = _bool(handoff_raw.get("enabled"), False)
+    if raw.get('schema', 0) < 4:
+        handoff_enabled = False
+    handoff = HandoffPolicy(
+        enabled=handoff_enabled,
+        token_threshold=_positive_int(handoff_raw.get("token_threshold"), DEFAULT_HANDOFF_TOKEN_THRESHOLD),
+        turn_threshold=_positive_int(handoff_raw.get("turn_threshold"), DEFAULT_HANDOFF_TURN_THRESHOLD),
+        reserve_tokens=_nonnegative_int(handoff_raw.get("reserve_tokens"), DEFAULT_HANDOFF_RESERVE_TOKENS),
+        reserve_turns=_nonnegative_int(handoff_raw.get("reserve_turns"), DEFAULT_HANDOFF_RESERVE_TURNS),
+        max_attempts=_positive_int(handoff_raw.get("max_attempts"), DEFAULT_HANDOFF_MAX_ATTEMPTS),
     )
     rules: list[Rule] = []
     raw_rules = raw.get("rules", [])
@@ -143,6 +197,7 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
         session_id=session_id,
         updated_at=str(raw.get("updated_at") or utc_now()),
         compression=compression,
+        handoff=handoff,
         recall=bool(raw.get("recall", True)),
         rules=rules,
         recall_mode=raw.get("recall_mode") if raw.get("recall_mode") in ("auto", "passive", "deep") else "auto",
@@ -152,11 +207,16 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
 def load_defaults(root: Path | None = None) -> dict[str, Any]:
     state = _normalize(_read_json(defaults_path(root)) or _default_dict(), "defaults")
     return {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
-            "recall_mode": state.recall_mode, "rules": []}
+            "recall_mode": state.recall_mode, "scope": state.scope,
+            "handoff": asdict(state.handoff), "rules": []}
 
 def load_state(session_id: str, root: Path | None = None) -> SessionState:
     path = session_path(session_id, root)
-    return _normalize(_read_json(path) or load_defaults(root), session_id)
+    raw = _read_json(path)
+    state = _normalize(raw or load_defaults(root), session_id)
+    if raw is not None and raw.get("schema") != SCHEMA:
+        _atomic_write(path, state.to_dict())
+    return state
 
 def _atomic_write(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -204,6 +264,7 @@ def save_defaults(change: Callable[[dict[str, Any]], None], root: Path | None = 
         change(base)
         state = _normalize(base, "defaults")
         result = {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
-                  "recall_mode": state.recall_mode, "rules": []}
+                  "recall_mode": state.recall_mode, "scope": state.scope,
+                  "handoff": asdict(state.handoff), "rules": []}
         _atomic_write(defaults_path(root), result)
         return result

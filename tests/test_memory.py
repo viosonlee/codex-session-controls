@@ -23,6 +23,11 @@ class MemoryTests(unittest.TestCase):
     def command(self, args, sid='one', cwd=None):
         return execute_command(sid, args, self.root, cwd=cwd or self.root)
 
+    def append(self, kind, *, metadata=None, timestamp=None, **payload):
+        with self.log.open('a') as stream:
+            entry = {'type': kind, 'payload': payload, 'metadata': metadata, 'timestamp': timestamp}
+            print(json.dumps(entry), file=stream)
+
     def event(self, name, sid='one', **kwargs):
         event = dict(hook_event_name=name, session_id=sid, cwd=str(self.root), **kwargs)
         output = handle(event, self.root)
@@ -90,6 +95,38 @@ class MemoryTests(unittest.TestCase):
         self.command('on')
         self.event('PreCompact', transcript_path=str(self.log))
         self.assertNotIn('paused', self.command('memory list'))
+
+    def test_usage_reuses_latest_window_when_record_omits_it(self):
+        from codex_session_controls.transcript import _update_usage
+        with journal('one', self.root) as memory:
+            _update_usage(memory, {'last_token_usage': {'total_tokens': 50},
+                                   'model_context_window': 100})
+            _update_usage(memory, {'last_token_usage': {'total_tokens': 75}})
+            self.assertEqual(memory.meta['last_total_tokens'], 75)
+            self.assertEqual(memory.meta['last_context_window'], 100)
+            self.assertEqual(memory.meta['percent'], 75)
+            self.assertEqual(memory.meta['remaining'], 25)
+
+    def test_aborted_turn_is_excluded_until_a_new_attempt_starts(self):
+        self.append('event_msg', type='task_started', turn_id='aborted')
+        self.append('event_msg', type='agent_message', message='partial')
+        self.append('event_msg', type='turn_aborted', turn_id='aborted')
+        self.event('Stop', transcript_path=str(self.log))
+        with journal('one', self.root) as memory:
+            self.assertEqual(memory.turn_stats()[0], 0)
+        self.append('event_msg', type='task_started', turn_id='retry')
+        self.append('event_msg', type='agent_message', message='complete')
+        self.event('Stop', transcript_path=str(self.log))
+        with journal('one', self.root) as memory:
+            self.assertEqual(memory.turn_stats()[0], 1)
+
+    def test_missing_turn_id_quality(self):
+        self.append('event_msg', type='agent_message', message='legacy response')
+        self.event('Stop', transcript_path=str(self.log))
+        with journal('one', self.root) as memory:
+            turns, quality = memory.turn_stats()
+            self.assertEqual(turns, 1)
+            self.assertNotEqual(quality, 'exact')
 
     def test_chinese_code_search_modes_and_isolation(self):
         self.command('memory set 数据库 数据库连接使用异步函数_open_db')

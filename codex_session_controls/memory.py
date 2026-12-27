@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 from .state import Compression, session_path, utc_now
 
@@ -47,6 +47,11 @@ def excerpt(body: str, query: str, size: int = 360) -> str:
     return ("…" if start else "") + body[start:start+size] + ("…" if start+size < len(body) else "")
 
 
+def _source(turn: str, role: str, body: str) -> str:
+    digest = sha256(body.strip().encode()).hexdigest()
+    return f"{turn}:{role}:{digest}"
+
+
 @contextmanager
 def journal(session_id: str, root: Path) -> Iterator[Memory]:
     with open_memory(session_path(session_id, root).with_suffix(".sqlite3")) as memory:
@@ -70,32 +75,59 @@ def open_memory(path: Path) -> Iterator[Memory]:
         db.execute("INSERT OR REPLACE INTO metadata VALUES (1, ?)", (json.dumps(memory.meta),))
 
 
+class HandoffTurnStats(NamedTuple):
+    total_turns: int
+    baseline: int
+    epoch_turns: int
+    quality: str
+
+
 class Memory:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
         db.execute("CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY, data TEXT)")
         db.execute("""CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY, source TEXT UNIQUE, role TEXT, body TEXT, created TEXT,
-            label TEXT, replaced_by INTEGER)""")
+            label TEXT, replaced_by INTEGER, turn_id TEXT)""")
+        # SQLite migrations are intentionally additive so old session databases
+        # remain readable and retain their source-based de-duplication markers.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+        if "turn_id" not in columns:
+            db.execute("ALTER TABLE messages ADD COLUMN turn_id TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS snapshots (
             id INTEGER PRIMARY KEY, boundary INTEGER, reason TEXT, created TEXT, keep_count INTEGER,
             highlights TEXT)""")
+        db.execute("CREATE TABLE IF NOT EXISTS completed_turns (turn_id TEXT PRIMARY KEY)")
+        row = db.execute("SELECT data FROM metadata WHERE id=1").fetchone()
+        self.meta = json.loads(row[0]) if row else {}
+        # Keep handoff metadata explicit so status, recovery and old databases
+        # all share the same state shape.
+        self.meta.setdefault('handoff_state', 'idle')
+        self.meta.setdefault('handoff_epoch', 0)
+        self.meta.setdefault('handoff_turn_baseline', 0)
+        self.meta.setdefault('handoff_attempts', 0)
+        self.meta.setdefault('handoff_trigger', None)
+        self.meta.setdefault('handoff_snapshot_id', None)
+        self.meta.setdefault('handoff_requested_turn', None)
+        self.meta.setdefault('handoff_completed_at', None)
+        self.meta.setdefault('handoff_output_path', None)
+        self.meta.setdefault('handoff_baseline_message_id', 0)
+        self.meta.setdefault('last_total_tokens', None)
+        self.meta.setdefault('last_context_window', None)
+        self.meta.setdefault('turn_count', 0)
+        self.meta.setdefault('turn_count_quality', 'exact')
+        self.meta.setdefault('aborted_turns', [])
         self.fts = bool(db.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
         if self.fts:
             db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(tokens)")
-        row = db.execute("SELECT data FROM metadata WHERE id=1").fetchone()
-        self.meta = json.loads(row[0]) if row else {}
 
     def add(self, role: str, body: str, turn: str = "", created: str = "", label: str = "") -> int | None:
-        if not body.strip():
+        if not body.strip() or (turn and turn == self.meta.get('paused_turn')):
             return None
-        source = None
-        if turn:
-            digest = sha256(body.strip().encode()).hexdigest()
-            source = f"{turn}:{role}:{digest}"
+        source = _source(turn or 'missing-turn-id', role, body)
         cursor = self.db.execute(
-            "INSERT OR IGNORE INTO messages(source,role,body,created,label) VALUES (?,?,?,?,?)",
-            (source, role, body, created or utc_now(), label),
+            "INSERT OR IGNORE INTO messages(source,role,body,created,label,turn_id) VALUES (?,?,?,?,?,?)",
+            (source, role, body, created or utc_now(), label, turn or None),
         )
         if not cursor.rowcount:
             return None
@@ -107,6 +139,33 @@ class Memory:
             self.db.execute("UPDATE messages SET replaced_by=? WHERE label=? AND id<? AND replaced_by IS NULL",
                             (key, label, key))
         return key
+
+    def mark_turn_started(self, turn: str | None) -> None:
+        """Forget an earlier abort marker when Codex starts a fresh attempt."""
+        if not turn:
+            return
+        aborted = self.meta.get('aborted_turns', [])
+        if not isinstance(aborted, list) or turn not in aborted:
+            return
+        self.meta['aborted_turns'] = [item for item in aborted if item != turn]
+
+    def mark_turn_aborted(self, turn: str | None) -> None:
+        """Exclude an interrupted turn from the completed-turn count."""
+        if not turn:
+            return
+        aborted = self.meta.get('aborted_turns', [])
+        if not isinstance(aborted, list):
+            aborted = []
+        if turn not in aborted:
+            aborted.append(turn)
+        self.meta['aborted_turns'] = aborted[-1000:]
+        if turn:
+            self.db.execute("DELETE FROM completed_turns WHERE turn_id=?", (turn,))
+
+    def mark_turn_completed(self, turn: str | None) -> None:
+        if not turn or turn in self.meta.get('aborted_turns', []):
+            return
+        self.db.execute("INSERT OR IGNORE INTO completed_turns(turn_id) VALUES (?)", (turn,))
 
     def forget(self, key: int) -> None:
         # Keep only a source marker so replaying a transcript cannot resurrect a forgotten row.
@@ -189,6 +248,116 @@ class Memory:
                 self.snapshot('context', policy.keep_replies)
             self.meta['above'] = above
 
+    def turn_stats(self) -> tuple[int, str]:
+        """Return completed assistant turns and a quality marker.
+
+        A turn_id is the stable unit across transcript, retries and multiple
+        assistant messages. Legacy rows without one are counted as individual
+        assistant replies and marked as a fallback so callers can disclose the
+        reduced confidence.
+        """
+        exact_rows = self.db.execute("""SELECT DISTINCT turn_id FROM messages
+            WHERE role='assistant' AND body IS NOT NULL AND replaced_by IS NULL
+            AND turn_id IS NOT NULL AND turn_id != ''""").fetchall()
+        aborted = self.meta.get('aborted_turns', [])
+        aborted_set = set(aborted) if isinstance(aborted, list) else set()
+        tracked = {row['turn_id'] for row in self.db.execute("SELECT turn_id FROM completed_turns")}
+        tracked.update(row['turn_id'] for row in exact_rows)
+        exact = sum(1 for turn in tracked if turn not in aborted_set)
+        legacy_count = self.db.execute("""SELECT count(*) FROM messages
+            WHERE role='assistant' AND body IS NOT NULL AND replaced_by IS NULL
+            AND (turn_id IS NULL OR turn_id = '')""").fetchone()[0]
+        if legacy_count:
+            return int(exact) + int(legacy_count), "fallback"
+        return int(exact), "exact"
+
+    def handoff_turn_stats(self) -> HandoffTurnStats:
+        """Refresh the handoff count without changing the session-wide journal."""
+        total, quality = self.turn_stats()
+        baseline = int(self.meta['handoff_turn_baseline'])
+        turns = max(0, total - baseline)
+        self.meta.update(turn_count=turns, turn_count_quality=quality)
+        return HandoffTurnStats(total, baseline, turns, quality)
+
+    def handoff_material(self, snapshot_id: int | None, state: object,
+                         root: Path | None = None, cwd: Path | None = None) -> dict:
+        """Build bounded, deterministic evidence for the final handoff prompt."""
+        snapshot = None
+        if snapshot_id is not None:
+            snapshot = self.db.execute("SELECT * FROM snapshots WHERE id=?", (snapshot_id,)).fetchone()
+        if snapshot is None:
+            snapshot = self.db.execute("SELECT * FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+
+        def safe(item: dict) -> dict:
+            return {key: _redact(str(value)) if isinstance(value, str) else value
+                    for key, value in item.items()}
+
+        highlighted: dict[str, dict] = {}
+        if snapshot:
+            try:
+                refs = json.loads(snapshot['highlights'])
+            except (TypeError, ValueError):
+                refs = {}
+            if isinstance(refs, dict):
+                for label, key in refs.items():
+                    if isinstance(key, int):
+                        row = self.db.execute("""SELECT * FROM messages WHERE id=?
+                            AND body IS NOT NULL AND replaced_by IS NULL""", (key,)).fetchone()
+                        if row:
+                            highlighted[str(label)] = safe(record(row, label=str(label)))
+
+        latest_user = self.db.execute("""SELECT * FROM messages WHERE role='user'
+            AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
+        latest_assistant = self.db.execute("""SELECT * FROM messages WHERE role='assistant'
+            AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
+        recent = [safe(record(row)) for row in reversed(self.recent(12))]
+        shared_notes: list[dict] = []
+        scope = getattr(state, "scope", "session")
+        if root is not None and scope != "session":
+            try:
+                with open_memory(shared_path(scope, root, cwd or Path(self.meta.get("cwd") or Path.cwd()))) as shared:
+                    shared_notes = [safe(record(row)) for row in reversed(shared.recent(8))]
+            except (OSError, sqlite3.Error):
+                shared_notes = []
+        stats = self.handoff_turn_stats()
+        recall_mode = getattr(state, "recall_mode", "auto")
+        recall_enabled = bool(getattr(state, "recall", True))
+        keyword_text = " ".join(item.get("text", "") for item in recent if isinstance(item, dict))
+        recall = {
+            "enabled": recall_enabled,
+            "mode": recall_mode,
+            "scope": getattr(state, "scope", "session"),
+            "old_session_id": getattr(state, "session_id", ""),
+            "keywords": list(dict.fromkeys(terms(keyword_text)))[:20],
+            "commands": [f":cs scope {getattr(state, 'scope', 'session')}",
+                         f":cs recall {recall_mode if recall_enabled else 'off'}"],
+        }
+        material = {
+            "session_id": getattr(state, "session_id", ""),
+            "cwd": self.meta.get("cwd"),
+            "snapshot_id": snapshot['id'] if snapshot else snapshot_id,
+            "created_at": utc_now(),
+            "goal": highlighted.get("goal") or (safe(record(latest_user, label="goal")) if latest_user else None),
+            "latest_request": highlighted.get("latest request") or (safe(record(latest_user, label="latest request")) if latest_user else None),
+            "progress": highlighted.get("progress") or (safe(record(latest_assistant, label="progress")) if latest_assistant else None),
+            "decisions": highlighted.get("decision"),
+            "constraints": highlighted.get("constraint"),
+            "pending": highlighted.get("pending"),
+            "recent_messages": recent,
+            "shared_notes": shared_notes,
+            "rules": [safe({'id': rule.id, 'text': rule.text}) for rule in getattr(state, 'rules', [])],
+            "turn_count": stats.epoch_turns,
+            "turn_count_quality": stats.quality,
+            "usage": {
+                "last_total_tokens": self.meta.get("last_total_tokens"),
+                "last_context_window": self.meta.get("last_context_window"),
+                "percent": self.meta.get("percent"),
+                "remaining": self.meta.get("remaining"),
+            },
+            "recall": recall,
+        }
+        return _bound_material(material)
+
     def restore(self, key: int | None = None) -> list[dict]:
         if key is None:
             row = self.db.execute("SELECT * FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
@@ -212,3 +381,48 @@ class Memory:
 def record(row: sqlite3.Row, query: str = "", label: str = "") -> dict:
     return {"id": row['id'], "role": row['role'], "time": row['created'], "label": label or row['label'],
             "text": excerpt(row['body'], query)}
+
+
+_SECRET_PATTERNS = (
+    re.compile(r"\b(?:sk|rk|pk|ghp|github_pat|xox[baprs]|AIza)[-_][A-Za-z0-9._-]{12,}\b", re.I),
+    re.compile(r"(?i)\b(?:password|passwd|secret|token|api[_ -]?key)\s*[:=]\s*[^\s,;]+"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.I),
+)
+
+
+def _redact(value: str) -> str:
+    for pattern in _SECRET_PATTERNS:
+        value = pattern.sub("[REDACTED]", value)
+    return value
+
+
+def _bound_material(material: dict, limit: int = 8000) -> dict:
+    """Keep prompt evidence bounded without dropping its top-level schema."""
+    encoded = json.dumps(material, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode()) <= limit:
+        return material
+    material['truncated'] = False
+    for collection in ('shared_notes', 'recent_messages'):
+        items = material.get(collection)
+        while isinstance(items, list) and items and len(encoded.encode()) > limit:
+            items.pop(0)
+            material['truncated'] = True
+            encoded = json.dumps(material, ensure_ascii=False, separators=(",", ":"))
+    for key in ("goal", "latest_request", "progress", "decisions", "constraints", "pending"):
+        value = material.get(key)
+        if isinstance(value, dict) and isinstance(value.get("text"), str) and len(encoded.encode()) > limit:
+            value["text"] = value["text"][:300] + "…"
+            material['truncated'] = True
+            encoded = json.dumps(material, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode()) > limit:
+        for key in ("goal", "latest_request", "progress", "decisions", "constraints", "pending"):
+            value = material.get(key)
+            if isinstance(value, dict) and isinstance(value.get("text"), str):
+                value["text"] = value["text"][:120] + "…"
+        material['shared_notes'] = []
+        material['recent_messages'] = material.get('recent_messages', [])[-3:]
+        material['truncated'] = True
+        encoded = json.dumps(material, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode()) > limit:
+        material['recent_messages'] = []
+    return material

@@ -12,6 +12,8 @@ Codex Session Controls adds local, session-scoped memory to Codex using Python
   Excerpts include source IDs and timestamps and consume context tokens.
 - Installs and removes only its own hook entry, preserving unrelated hooks.
 - Can check for and fast-forward to updates from the configured Git `origin`.
+- Produces a final, copyable `SESSION_HANDOFF` before the configured token or
+  turn limit and stores a recovery copy under `session-controls/handoffs/`.
 
 New sessions default to `hybrid 75 80 keep 20` with automatic recall. Explicit
 defaults and existing per-session settings take precedence. The first regular
@@ -61,6 +63,11 @@ sending it to the model:
 :cs recall passive          # search only for explicit history questions
 :cs recall last             # IDs of last delivered excerpts
 :cs recall stats
+:cs handoff status          # show thresholds and current state
+:cs handoff now             # request a handoff after the next normal reply
+:cs handoff on|off
+:cs handoff show             # recover the latest local handoff
+:cs handoff reset           # start counting turns from zero without deleting history
 
 :cs memory list
 :cs memory search 数据库
@@ -132,6 +139,21 @@ python3 -m codex_session_controls.cli benchmark
   Each excerpt is limited to 360 characters. Injection prioritizes rules and
   uses at most 7,500 UTF-8 bytes per event, scaling down history as context fills.
   Use `memory show ID` to inspect a complete message in the selected scope.
+- Handoff defaults to a 250,000-token threshold and a 100-turn threshold. It
+  reserves 12,000 tokens and one turn for the final response. The first `Stop`
+  near either limit returns a continuation instruction. The next `Stop`
+  validates the handoff markers, saves the final reply, and does not block
+  again in the same epoch. Missing markers or an active stop hook switch the
+  session to manual recovery. Use `:cs handoff show` to recover the
+  deterministic local version.
+- `:cs handoff status` shows both `epoch turns` (turns since the last reset
+  against the trigger cutoff, normally 99) and `session turns` (the cumulative
+  total). `:cs handoff reset` syncs available history before setting the new
+  baseline. It clears the pending handoff, not messages, snapshots or Codex
+  context. Turning handoff off and back on preserves that baseline.
+- Session-scope recall is copied into the handoff because a new session cannot
+  access the old session database. Project and global scope handoffs include
+  the commands needed to select the shared scope and recall mode.
 
 ## Test
 
