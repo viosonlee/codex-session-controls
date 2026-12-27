@@ -14,6 +14,95 @@ from codex_session_controls.memory import journal
 from codex_session_controls.state import HandoffPolicy, load_state, update_state
 
 
+# Independent of the production outline and renderer. Commands and fenced blocks
+# are recommended in the prompt, not required for an otherwise usable reply.
+VALID_HANDOFF = """<!-- CS_SESSION_HANDOFF:v1 -->
+# Session Handoff
+## 1. 总体目标
+实现交接。
+## 2. 用户明确要求
+保留历史。
+## 3. 当前进度
+### 已完成
+设计
+### 进行中
+实现
+### 未开始
+回归
+## 4. 关键决定
+保留兼容性。
+## 5. 约束
+只读历史。
+## 6. 文件状态
+未知
+## 7. 测试状态
+未验证
+## 8. 当前错误和阻塞
+无
+## 9. 下一步
+执行测试。
+## 10. Recall 方式
+Recall: auto; scope: session; old session ID: sid
+## 11. 新会话启动提示词
+确认进度，继续执行测试。
+<!-- /CS_SESSION_HANDOFF -->"""
+
+
+class HandoffFormatTests(unittest.TestCase):
+    recall = dict(enabled=True, mode='auto', scope='session', old_session_id='sid')
+
+    def test_independent_reply_and_disabled_recall(self):
+        self.assertTrue(handoff.is_handoff_output(VALID_HANDOFF, self.recall))
+        chinese = VALID_HANDOFF.replace('Recall: auto; scope: session', 'Recall：开启，模式为 auto，scope为session')
+        self.assertTrue(handoff.is_handoff_output(chinese, self.recall))
+        disabled = VALID_HANDOFF.replace('Recall: auto; scope: session',
+                                         'Recall: off; scope: `project`')
+        self.assertTrue(handoff.is_handoff_output(disabled, dict(self.recall, enabled=False, scope='project')))
+        self.assertFalse(handoff.is_handoff_output(VALID_HANDOFF, dict(self.recall, enabled=False)))
+
+    def test_rejects_individual_format_violations_even_with_valid_markers(self):
+        cases = (
+            (None, 'missing_reply'),
+            ('   ', 'missing_reply'),
+            ('ordinary text', 'invalid_markers'),
+            ('prefix ' + VALID_HANDOFF, 'invalid_markers'),
+            (VALID_HANDOFF + ' suffix', 'invalid_markers'),
+            (handoff.START_MARKER + VALID_HANDOFF, 'invalid_markers'),
+            (VALID_HANDOFF + handoff.END_MARKER, 'invalid_markers'),
+            (VALID_HANDOFF.replace('# Session Handoff', '# Other'), 'invalid_title'),
+            (VALID_HANDOFF.replace('## 6. 文件状态', ''), 'invalid_sections'),
+            (VALID_HANDOFF.replace('### 未开始', ''), 'invalid_sections'),
+            (VALID_HANDOFF.replace('## 4. 关键决定', '## 4. 关键决定\n## 4. 关键决定'), 'invalid_sections'),
+            (VALID_HANDOFF.replace('### 已完成\n设计\n### 进行中',
+                                   '### 进行中\n设计\n### 已完成'), 'invalid_sections'),
+            (VALID_HANDOFF.replace('实现交接。', '   '), 'empty_section'),
+            (VALID_HANDOFF.replace('设计', '```text\n```'), 'empty_section'),
+            (VALID_HANDOFF.replace('scope: session', 'scope: project'), 'invalid_recall'),
+            (VALID_HANDOFF.replace('scope: session', 'scope: project\n:cs scope session'), 'invalid_recall'),
+            (VALID_HANDOFF.replace('Recall: auto', 'Recall: deep\n:cs recall auto'), 'invalid_recall'),
+            (VALID_HANDOFF.replace('Recall: auto', 'Recall: automatic'), 'invalid_recall'),
+            (VALID_HANDOFF.replace('ID: sid', 'ID: sid-other'), 'invalid_recall'),
+        )
+        for index, (reply, error) in enumerate(cases):
+            with self.subTest(index=index, error=error):
+                self.assertFalse(handoff.is_handoff_output(reply, self.recall))
+                self.assertEqual(handoff.validate_handoff_output(reply, self.recall).error_code, error)
+
+    def test_renderer_output_uses_frozen_recall_and_ignores_quoted_notes(self):
+        for scope in ('session', 'project', 'global'):
+            for mode in ('auto', 'deep', 'passive', 'off'):
+                with self.subTest(scope=scope, mode=mode):
+                    recall = dict(self.recall, scope=scope, enabled=mode != 'off',
+                                  mode=mode if mode != 'off' else 'auto', keywords=['scope', 'session'],
+                                  commands=[f':cs scope {scope}', f':cs recall {mode}'])
+                    material = dict.fromkeys(('goal', 'latest_request', 'progress', 'pending',
+                                              'constraints', 'decisions'))
+                    material.update(recall=recall, recent_messages=[], rules=[],
+                                    shared_notes=[dict(label='example', text=':cs scope project\n:cs recall deep')])
+                    reply = handoff.render_deterministic_handoff(material)
+                    self.assertTrue(handoff.is_handoff_output(reply, recall))
+
+
 class HandoffTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
@@ -30,6 +119,20 @@ class HandoffTests(unittest.TestCase):
             values = {**state.handoff.__dict__, 'enabled': True, **changes}
             state.handoff = HandoffPolicy(**values)
         update_state('sid', change, self.root)
+
+    def test_corrupt_saved_final_falls_back_to_frozen_material(self):
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('t', 'recoverable progress')
+        self.assertEqual(self.stop('t', VALID_HANDOFF), {})
+        self.assertEqual(execute_command('sid', 'handoff show', self.root), VALID_HANDOFF)
+        path = handoff.handoff_path(self.root, 'sid')
+        original = path.read_text(encoding='utf-8')
+        for corrupted in (original.replace('## 6. 文件状态', ''), original.replace('scope: session', 'scope: project')):
+            with self.subTest():
+                path.write_text(corrupted, encoding='utf-8')
+                recovered = execute_command('sid', 'handoff show', self.root)
+                self.assertIn('recoverable progress', recovered)
+                self.assertTrue(handoff.is_handoff_output(recovered, HandoffFormatTests.recall))
 
     def test_token_threshold_uses_reserve_and_only_requests_once(self):
         self.policy(token_threshold=100, reserve_tokens=10, turn_threshold=1000)

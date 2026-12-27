@@ -145,10 +145,12 @@ python3 -m codex_session_controls.cli benchmark
 - Handoff defaults to a 250,000-token threshold and a 100-turn threshold. It
   reserves 12,000 tokens and one turn for the final response. The first `Stop`
   near either limit returns a continuation instruction. The next `Stop`
-  validates the handoff markers, saves the final reply, and does not block
-  again in the same epoch. Missing markers or an active stop hook switch the
-  session to manual recovery. Use `:cs handoff show` to recover the
-  deterministic local version.
+  checks unique markers, the title, 11 ordered sections, three progress
+  subsections, nonempty content and the frozen recall settings and session ID.
+  It saves a valid reply without blocking again in the same epoch. Recall
+  commands and a fenced startup prompt are recommended, not mandatory.
+  `:cs handoff show` applies the same checks to the saved reply and falls
+  back to the deterministic local version if the file is damaged.
 - The complete `Stop` handoff prompt, including reset instructions and JSON,
   is limited to 7,500 UTF-8 bytes. Only the model's copy is trimmed: duplicate
   history, shared notes, older messages and keywords go before highlights.
