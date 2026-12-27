@@ -151,6 +151,10 @@ python3 -m codex_session_controls.cli benchmark
   commands and a fenced startup prompt are recommended, not mandatory.
   `:cs handoff show` applies the same checks to the saved reply and falls
   back to the deterministic local version if the file is damaged.
+- If automatic handoff cannot finish, the hook explains why and suggests
+  `:cs handoff show`. `:cs handoff status` shows the failure code and a safe
+  description, not raw replies or filesystem exceptions. Starting a new
+  request, enabling handoff, resetting or successfully delivering clears it.
 - The complete `Stop` handoff prompt, including reset instructions and JSON,
   is limited to 7,500 UTF-8 bytes. Only the model's copy is trimmed: duplicate
   history, shared notes, older messages and keywords go before highlights.

@@ -9,7 +9,9 @@ import re
 from .memory import Memory, journal, open_memory, record, shared_path
 from .state import SessionState, load_state, locked_file, save_state, session_path, utc_now
 from .transcript import sync, sync_usage
-from .handoff import is_handoff_output, render_handoff_prompt, save_handoff
+from .handoff import (clear_handoff_error, handoff_error_message, render_handoff_prompt,
+                      save_handoff, validate_handoff_output)
+from .redaction import redact
 
 EVENTS = ('UserPromptSubmit', 'SessionStart', 'Stop', 'PreCompact')
 MAX_BYTES = 7500
@@ -57,10 +59,11 @@ def should_trigger_handoff(memory: Memory, state: SessionState) -> bool:
     return _usage_trigger(memory, state) is not None
 
 
-def _manual_required(memory: Memory, reason: str, *, message: str = '交接回复未通过格式检查') -> dict:
-    memory.meta['handoff_state'] = 'manual_required'
-    memory.meta['handoff_error'] = reason
-    return {'systemMessage': f'{message}，请使用 :cs handoff show 获取可复制版本。'}
+def _manual_required(memory: Memory, code: str, section: str | None = None) -> dict:
+    message = handoff_error_message(code, section)
+    memory.meta.update(handoff_state='manual_required', handoff_error_code=code,
+                       handoff_error_section=section, handoff_error=f'{code}: {message}')
+    return {'systemMessage': f'{message}。请使用 :cs handoff show 获取可复制版本。'}
 
 
 def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, message: str | None) -> dict:
@@ -70,32 +73,30 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
         return {}
     active = bool(event.get('stop_hook_active'))
     current = memory.meta.get('handoff_state', 'idle')
-    if isinstance(message, str) and not message.strip():
-        message = None
-    if message is None and current == 'requested':
-        message = memory.latest_handoff_reply()
     if current == 'requested':
-        recall = memory.meta.get('handoff_material', {}).get('recall')
-        if message and is_handoff_output(message, recall):
-            snapshot_id = memory.meta.get('handoff_snapshot_id')
-            material = memory.frozen_handoff_material()
-            if not isinstance(material, dict):
-                return _manual_required(memory, 'missing frozen handoff material')
-            created = utc_now()
-            try:
-                path = save_handoff(root, state.session_id,
-                                    trigger=memory.meta.get('handoff_trigger'),
-                                    snapshot_id=snapshot_id, material=material,
-                                    final_output=message, created_at=created,
-                                    epoch=int(memory.meta.get('handoff_epoch', 0)))
-            except (OSError, ValueError) as exc:
-                memory.meta['handoff_state'] = 'failed'
-                memory.meta['handoff_error'] = str(exc)
-                return _manual_required(memory, str(exc))
-            memory.meta.update(handoff_state='delivered', handoff_completed_at=created,
-                               handoff_output_path=str(path))
-            return {}
-        return _manual_required(memory, 'missing SESSION_HANDOFF markers')
+        material = memory.frozen_handoff_material()
+        if material is None:
+            return _manual_required(memory, 'missing_material')
+        if not isinstance(message, str) or not message.strip():
+            message = memory.latest_handoff_reply()
+        # Check the same masked text that will be saved and later recovered.
+        final = redact(message) if message else ''
+        result = validate_handoff_output(final, material['recall'])
+        if result.error_code:
+            return _manual_required(memory, result.error_code, result.section)
+        created = utc_now()
+        try:
+            path = save_handoff(root, state.session_id,
+                                trigger=memory.meta.get('handoff_trigger'),
+                                snapshot_id=memory.meta.get('handoff_snapshot_id'),
+                                material=material, final_output=final, created_at=created,
+                                epoch=int(memory.meta.get('handoff_epoch', 0)))
+        except (OSError, ValueError):
+            return _manual_required(memory, 'save_failed')
+        clear_handoff_error(memory.meta)
+        memory.meta.update(handoff_state='delivered', handoff_completed_at=created,
+                           handoff_output_path=str(path), handoff_material=material)
+        return {}
     if current in {'delivered', 'failed', 'manual_required'}:
         return {}
     trigger = _usage_trigger(memory, state)
@@ -116,7 +117,7 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
                                                      Path(event.get('cwd') or Path.cwd())),
             handoff_epoch=int(memory.meta.get('handoff_epoch', 0)) + 1,
         )
-        return _manual_required(memory, 'stop_hook_active prevented continuation')
+        return _manual_required(memory, 'stop_hook_active')
     snapshot_id = memory.snapshot('handoff', state.compression.keep_replies)
     material = memory.handoff_material(snapshot_id, state, root, Path(event.get('cwd') or Path.cwd()))
     attempts = int(memory.meta.get('handoff_attempts', 0)) + 1
@@ -134,8 +135,7 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
     )
     prompt = render_handoff_prompt(material)
     if prompt is None:
-        return _manual_required(memory, 'handoff prompt exceeds UTF-8 byte budget',
-                                message='交接提示词超出长度预算，已保留本地交接资料')
+        return _manual_required(memory, 'prompt_budget_exceeded')
     memory.meta['handoff_state'] = 'requested'
     return {'decision': 'block', 'reason': prompt}
 

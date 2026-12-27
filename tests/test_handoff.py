@@ -264,7 +264,7 @@ class HandoffTests(unittest.TestCase):
         execute_command('sid', 'rule add ' + rule, self.root)
         result = self.stop('first', 'original work')
         self.assertEqual(set(result), {'systemMessage'})
-        self.assertIn('交接提示词超出长度预算', result['systemMessage'])
+        self.assert_manual(result, 'prompt_budget_exceeded', '交接提示词超出长度预算')
         self.assertIn(':cs handoff show', result['systemMessage'])
         self.assertNotIn('不可丢失', result['systemMessage'])
         self.assertEqual(self.stop('next', 'unrelated work'), {})
@@ -578,6 +578,90 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result['decision'], 'block')
         self.assertIn('turn', result['reason'])
 
+    def assert_manual(self, result, code, hint):
+        self.assertEqual(set(result), {'systemMessage'})
+        message = result['systemMessage']
+        self.assertIn(hint, message)
+        self.assertIn(':cs handoff show', message)
+        status = execute_command('sid', 'handoff status', self.root)
+        self.assertIn('state: manual_required', status)
+        self.assertIn(code, status)
+        self.assertIn(hint, status)
+        with journal('sid', self.root) as memory:
+            self.assertEqual(memory.meta['handoff_error_code'], code)
+            self.assertNotIn('private_detail', memory.meta['handoff_error'])
+        self.assertNotIn('private_detail', message + status)
+
+    def test_format_failure_messages_identify_the_failed_check(self):
+        cases = (
+            ('# Session Handoff', '# private_detail', 'invalid_title', '主标题'),
+            ('## 6. 文件状态', '', 'invalid_sections', '文件状态'),
+            ('### 已完成', '### 已完成\n### 已完成', 'invalid_sections', '重复'),
+            ('未验证', '', 'empty_section', '测试状态'),
+            ('scope: session', 'scope: project', 'invalid_recall', 'Recall'),
+        )
+        for original, replacement, code, hint in cases:
+            with self.subTest(code=code):
+                execute_command('sid', 'handoff now', self.root)
+                self.assertEqual(self.stop('t')['decision'], 'block')
+                result = self.stop('t', VALID_HANDOFF.replace(original, replacement))
+                self.assert_manual(result, code, hint)
+                self.assertEqual(self.stop('t', 'no retry'), {})
+
+    def test_missing_or_damaged_material_is_recoverable(self):
+        for turn, damaged in enumerate((None, [], {}, {'recall': None}, {'recall': {}})):
+            with self.subTest(damaged=damaged):
+                execute_command('sid', 'handoff now', self.root)
+                self.assertEqual(self.stop(str(turn), 'work to recover')['decision'], 'block')
+                with journal('sid', self.root) as memory:
+                    memory.meta['handoff_material'] = damaged
+                result = self.stop(str(turn), VALID_HANDOFF)
+                self.assert_manual(result, 'missing_material', '交接资料')
+                self.assertIn('work to recover', execute_command('sid', 'handoff show', self.root))
+
+    def test_damaged_nested_evidence_does_not_leave_the_request_pending(self):
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('t', 'recoverable')
+        with journal('sid', self.root) as memory:
+            memory.meta['handoff_material']['recent_messages'] = [None]
+        self.assert_manual(self.stop('t', VALID_HANDOFF), 'missing_material', '交接资料')
+        self.assertIn('recoverable', execute_command('sid', 'handoff show', self.root))
+
+    def test_save_failure_keeps_recovery_private_and_never_reblocks(self):
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('t', 'frozen progress')
+        with journal('sid', self.root) as memory:
+            memory.meta['handoff_output_path'] = 'previous recovery file'
+        with patch('codex_session_controls.lifecycle.save_handoff', side_effect=OSError('private_detail')):
+            result = self.stop('t', VALID_HANDOFF)
+        self.assert_manual(result, 'save_failed', '保存失败')
+        self.assertIn('output: none', execute_command('sid', 'handoff status', self.root))
+        self.assertEqual(self.stop('t', 'do not retry'), {})
+        self.assertIn('frozen progress', execute_command('sid', 'handoff show', self.root))
+        self.assertFalse(handoff.handoff_path(self.root, 'sid').exists())
+
+    def test_legacy_error_text_is_never_displayed_and_new_requests_clear_errors(self):
+        for action in ('now', 'on', 'reset'):
+            with self.subTest(action=action):
+                with journal('sid', self.root) as memory:
+                    memory.meta.update(handoff_state='failed', handoff_error='private_detail',
+                                       handoff_error_code='private_detail')
+                self.assertNotIn('private_detail', execute_command('sid', 'handoff status', self.root))
+                status = execute_command('sid', 'handoff ' + action, self.root)
+                self.assertNotIn('error:', status)
+                with journal('sid', self.root) as memory:
+                    self.assertIsNone(memory.meta.get('handoff_error'))
+                    self.assertIsNone(memory.meta.get('handoff_error_code'))
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('new', 'new work')
+        with journal('sid', self.root) as memory:
+            memory.meta.update(handoff_error='stale', handoff_error_code='invalid_markers')
+        self.assertEqual(self.stop('new', VALID_HANDOFF), {})
+        with journal('sid', self.root) as memory:
+            self.assertEqual(memory.meta['handoff_state'], 'delivered')
+            self.assertIsNone(memory.meta.get('handoff_error'))
+            self.assertIsNone(memory.meta.get('handoff_error_code'))
+
     def test_missing_marker_is_manual_and_show_recovers(self):
         self.policy(token_threshold=10, reserve_tokens=1, turn_threshold=1000)
         with journal('sid', self.root) as memory:
@@ -586,7 +670,7 @@ class HandoffTests(unittest.TestCase):
         handle({'hook_event_name': 'Stop', 'session_id': 'sid', 'last_assistant_message': 'normal'}, self.root)
         result = handle({'hook_event_name': 'Stop', 'session_id': 'sid',
                          'last_assistant_message': 'missing markers'}, self.root)
-        self.assertIn('systemMessage', result)
+        self.assert_manual(result, 'invalid_markers', '标记')
         with journal('sid', self.root) as memory:
             self.assertEqual(memory.meta['handoff_state'], 'manual_required')
         shown = execute_command('sid', 'handoff show', self.root)
@@ -601,7 +685,7 @@ class HandoffTests(unittest.TestCase):
                         'last_assistant_message': 'normal'}, self.root)
         self.assertEqual(first['decision'], 'block')
         result = handle({'hook_event_name': 'Stop', 'session_id': 'sid'}, self.root)
-        self.assertIn('systemMessage', result)
+        self.assert_manual(result, 'missing_reply', '未收到')
         with journal('sid', self.root) as memory:
             self.assertEqual(memory.meta['handoff_state'], 'manual_required')
 
@@ -643,7 +727,7 @@ class HandoffTests(unittest.TestCase):
         result = handle({'hook_event_name': 'Stop', 'session_id': 'sid',
                          'last_assistant_message': 'normal',
                          'stop_hook_active': True}, self.root)
-        self.assertIn('systemMessage', result)
+        self.assert_manual(result, 'stop_hook_active', 'Stop Hook')
         shown = execute_command('sid', 'handoff show', self.root)
         self.assertIn('recover this work', shown)
 

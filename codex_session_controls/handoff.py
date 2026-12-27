@@ -34,6 +34,38 @@ class HandoffValidation:
     section: str | None = None
 
 
+_ERROR_MESSAGES = {
+    "missing_reply": "未收到最终交接回复",
+    "invalid_markers": "交接首尾标记缺失、重复或位置错误",
+    "invalid_title": "交接文档主标题应为 # Session Handoff",
+    "invalid_sections": "交接章节缺失、重复或顺序错误",
+    "empty_section": "交接章节缺少正文",
+    "invalid_recall": "Recall 信息缺失或与本次交接配置不一致",
+    "missing_material": "冻结的交接资料缺失或损坏，将尝试从本地记录恢复",
+    "save_failed": "交接文件保存失败，已保留本地交接资料",
+    "stop_hook_active": "其他 Stop Hook 正在运行，无法继续自动交接",
+    "prompt_budget_exceeded": "交接提示词超出长度预算，已保留本地交接资料",
+}
+
+
+def handoff_error_message(code: str | None, section: str | None = None, *, include_code: bool = False) -> str:
+    """Do not echo legacy exception text, untrusted output or arbitrary metadata."""
+    if not isinstance(code, str) or code not in _ERROR_MESSAGES:
+        return "交接未完成，具体原因未知"
+    message = _ERROR_MESSAGES[code]
+    if section in _ORDER:
+        if code == "invalid_sections":
+            message = f"交接缺少必要章节「{section}」"
+        elif code == "empty_section":
+            message = f"交接章节「{section}」缺少正文"
+    return f"{code}: {message}" if include_code else message
+
+
+def clear_handoff_error(meta: dict) -> None:
+    for key in ("handoff_error", "handoff_error_code", "handoff_error_section"):
+        meta.pop(key, None)
+
+
 def _recall_matches(text: str, recall: dict | None) -> bool:
     # Quoted shared notes may contain examples for unrelated settings.
     details = "\n".join(line for line in text.splitlines() if not line.startswith(">"))

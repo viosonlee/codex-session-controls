@@ -6,7 +6,8 @@ import re
 import shlex
 from pathlib import Path
 from . import memory_commands
-from .handoff import read_handoff, render_deterministic_handoff
+from .handoff import (clear_handoff_error, handoff_error_message, read_handoff,
+                      render_deterministic_handoff)
 from .memory import Memory, journal
 
 from .state import (
@@ -228,7 +229,8 @@ def _recall_settings(args: list[str]) -> dict:
 def _handoff_status(state: SessionState, memory: Memory) -> str:
     meta = memory.meta
     stats = memory.handoff_turn_stats()
-    return "\n".join([
+    output = meta.get('handoff_output_path') if meta.get('handoff_state') == 'delivered' else None
+    lines = [
         f"handoff: {'on' if state.handoff.enabled else 'off'}",
         f"token threshold: {state.handoff.token_threshold}",
         f"turn threshold: {state.handoff.turn_threshold}",
@@ -241,8 +243,13 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"epoch: {meta.get('handoff_epoch', 0)}; baseline turn: {stats.baseline}",
         f"attempts: {meta.get('handoff_attempts', 0)}",
         f"trigger: {meta.get('handoff_trigger') or 'none'}",
-        f"output: {meta.get('handoff_output_path') or 'none'}",
-    ])
+        f"output: {output or 'none'}",
+    ]
+    if meta.get('handoff_state') in {'manual_required', 'failed'}:
+        code = meta.get('handoff_error_code')
+        error = handoff_error_message(code, meta.get('handoff_error_section'), include_code=True)
+        lines.append(f"error: {error}")
+    return "\n".join(lines)
 
 
 def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
@@ -255,6 +262,8 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
     with locked_file(session_path(session_id, root)), journal(session_id, root) as memory:
         state = load_state(session_id, root)
         meta = memory.meta
+        if action in {'on', 'now', 'reset'}:
+            clear_handoff_error(meta)
         if action in {'on', 'off'}:
             state.handoff.enabled = action == 'on'
             save_state(state, root)
@@ -262,17 +271,16 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                 meta.update(handoff_epoch=int(meta['handoff_epoch']) + 1, handoff_state='idle',
                             handoff_attempts=0, handoff_token_rearm_pending=False)
             elif meta['handoff_state'] in {'requested', 'armed'}:
-                meta.update(handoff_state='idle', handoff_error='disabled by command')
+                meta.update(handoff_state='idle')
         elif action == 'now':
-            meta.update(handoff_state='armed', handoff_trigger='manual', handoff_attempts=0,
-                        handoff_error=None)
+            meta.update(handoff_state='armed', handoff_trigger='manual', handoff_attempts=0)
         elif action == 'reset':
             rollout = transcript_path or meta.get('cursor', {}).get('path') or find_rollout(session_id)
             sync(memory, rollout, session_id, paused=state.compression.mode == 'native')
             total, _ = memory.turn_stats()
             memory.reset_handoff_material()
             for key in ('handoff_trigger', 'handoff_snapshot_id', 'handoff_requested_turn',
-                        'handoff_completed_at', 'handoff_output_path', 'handoff_error',
+                        'handoff_completed_at', 'handoff_output_path',
                         'handoff_baseline_message_id', 'handoff_baseline_turn', 'handoff_material'):
                 meta.pop(key, None)
             meta.update(handoff_state='idle', handoff_epoch=int(meta['handoff_epoch']) + 1,
@@ -281,7 +289,7 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
         elif action == 'show':
             material = memory.frozen_handoff_material()
             # A legacy final may repeat unlabelled keywords from unsafe evidence.
-            if material == meta.get('handoff_material'):
+            if material is not None and material == meta.get('handoff_material'):
                 saved = read_handoff(root, session_id, meta)
                 if saved:
                     return saved
