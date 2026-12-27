@@ -1,6 +1,7 @@
 """Session-local message journal, extractive checkpoints and lexical search."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
@@ -9,6 +10,7 @@ import re
 import sqlite3
 from typing import Iterator, NamedTuple
 
+from .handoff import marked
 from .state import Compression, session_path, utc_now
 
 
@@ -73,6 +75,18 @@ def open_memory(path: Path) -> Iterator[Memory]:
         memory = Memory(db)
         yield memory
         db.execute("INSERT OR REPLACE INTO metadata VALUES (1, ?)", (json.dumps(memory.meta),))
+
+
+def _highlight(refs: dict[str, int], row: sqlite3.Row) -> None:
+    if row['role'] == 'user':
+        refs.setdefault('goal', row['id'])
+        refs['latest request'] = row['id']
+    if row['role'] == 'assistant':
+        refs['progress'] = row['id']
+    for label, pattern in [('constraint', r'必须|禁止|不得|must|never'), ('decision', r'决定|采用|改用|decided|chosen'),
+                           ('pending', r'待办|下一步|未完成|阻塞|todo|blocked|next step')]:
+        if re.search(pattern, row['body'], re.I):
+            refs[label] = row['id']
 
 
 class HandoffTurnStats(NamedTuple):
@@ -221,15 +235,7 @@ class Memory:
         highlights = json.loads(previous['highlights']) if previous else {}
         for row in self.db.execute("SELECT * FROM messages WHERE id>? AND body IS NOT NULL ORDER BY id",
                                    (previous['boundary'] if previous else 0,)):
-            if row['role'] == 'user':
-                highlights.setdefault('goal', row['id'])
-                highlights['latest request'] = row['id']
-            if row['role'] == 'assistant':
-                highlights['progress'] = row['id']
-            for label, pattern in [('constraint', r'必须|禁止|不得|must|never'), ('decision', r'决定|采用|改用|decided|chosen'),
-                                   ('pending', r'待办|下一步|未完成|阻塞|todo|blocked|next step')]:
-                if re.search(pattern, row['body'], re.I):
-                    highlights[label] = row['id']
+            _highlight(highlights, row)
         cursor = self.db.execute("INSERT INTO snapshots(boundary,reason,created,keep_count,highlights) VALUES (?,?,?,?,?)",
                                  (boundary, reason, utc_now(), keep, json.dumps(highlights)))
         return cursor.lastrowid
@@ -279,41 +285,103 @@ class Memory:
         self.meta.update(turn_count=turns, turn_count_quality=quality)
         return HandoffTurnStats(total, baseline, turns, quality)
 
+    def reset_handoff_material(self) -> None:
+        """Fence off synced history without changing the journal or ordinary snapshots."""
+        self.meta['handoff_material_baseline_id'] = self.db.execute(
+            'SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
+        # A retry can have a new message ID. Some turns have only a completion
+        # event at reset time, so a lookup in pre-reset messages alone isn't enough.
+        self.db.execute('''CREATE TABLE IF NOT EXISTS handoff_prior_turns (
+            turn_id TEXT PRIMARY KEY) WITHOUT ROWID''')
+        self.db.execute('''INSERT OR IGNORE INTO handoff_prior_turns
+            SELECT turn_id FROM messages WHERE turn_id IS NOT NULL AND turn_id != ''
+            UNION ALL SELECT turn_id FROM completed_turns''')
+        pending = (self.meta.get('cursor', {}).get('turn'), self.meta.get('handoff_requested_turn'),
+                   self.meta.get('paused_turn'), *self.meta.get('aborted_turns', []))
+        self.db.executemany('INSERT OR IGNORE INTO handoff_prior_turns VALUES (?)',
+                            ((turn,) for turn in pending if turn))
+
+    def is_prior_handoff_turn(self, turn: str | None) -> bool:
+        if not turn or 'handoff_material_baseline_id' not in self.meta:
+            return False
+        return self.db.execute('SELECT 1 FROM handoff_prior_turns WHERE turn_id=?',
+                               (turn,)).fetchone() is not None
+
+    def _handoff_rows(self, after: int, through: int, *, latest_reply: bool = False) -> sqlite3.Cursor:
+        sql = '''SELECT * FROM messages WHERE id>? AND id<=?
+                 AND body IS NOT NULL AND replaced_by IS NULL'''
+        params: list[object] = [after, through]
+        if 'handoff_material_baseline_id' in self.meta:
+            # A partial JSONL line may first become readable after reset. Only
+            # reject provably older timestamps; legacy rows may lack a usable one.
+            sql += ''' AND (turn_id IS NULL OR turn_id NOT IN (SELECT turn_id FROM handoff_prior_turns))
+                       AND NOT coalesce(julianday(created) < julianday(?), 0)'''
+            params.append(self.meta.get('handoff_epoch_started_at'))
+        sql += " AND role='assistant' ORDER BY id DESC LIMIT 1" if latest_reply else " ORDER BY id"
+        return self.db.execute(sql, params)
+
+    def latest_handoff_reply(self) -> str | None:
+        after = max(self.meta.get('handoff_baseline_message_id', 0),
+                    self.meta.get('handoff_material_baseline_id', 0))
+        row = self._handoff_rows(after, 2**63-1, latest_reply=True).fetchone()
+        return row['body'] if row else None
+
+    def _handoff_window(self, baseline: int, boundary: int) -> tuple[dict[str, int], deque[sqlite3.Row]]:
+        # Snapshot highlights intentionally inherit the original session goal.
+        # Re-extract from this interval, including evidence outside the recent tail.
+        refs: dict[str, int] = {}
+        recent: deque[sqlite3.Row] = deque(maxlen=12)
+        for row in self._handoff_rows(baseline, boundary):
+            if row['role'] == 'assistant' and marked(row['body']):
+                continue  # A rollout can replay the final handoff without a turn ID.
+            _highlight(refs, row)
+            recent.append(row)
+        return refs, recent
+
     def handoff_material(self, snapshot_id: int | None, state: object,
                          root: Path | None = None, cwd: Path | None = None) -> dict:
         """Build bounded, deterministic evidence for the final handoff prompt."""
+        baseline = self.meta.get('handoff_material_baseline_id')
         snapshot = None
         if snapshot_id is not None:
             snapshot = self.db.execute("SELECT * FROM snapshots WHERE id=?", (snapshot_id,)).fetchone()
-        if snapshot is None:
+        if snapshot is None and baseline is None:
             snapshot = self.db.execute("SELECT * FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
 
         def safe(item: dict) -> dict:
             return {key: _redact(str(value)) if isinstance(value, str) else value
                     for key, value in item.items()}
 
-        highlighted: dict[str, dict] = {}
-        if snapshot:
+        if baseline is not None:
+            refs, rows = self._handoff_window(baseline, snapshot['boundary'] if snapshot else 2**63-1)
+            recent = [safe(record(row)) for row in rows]
+        else:
             try:
-                refs = json.loads(snapshot['highlights'])
+                refs = json.loads(snapshot['highlights']) if snapshot else {}
             except (TypeError, ValueError):
                 refs = {}
-            if isinstance(refs, dict):
-                for label, key in refs.items():
-                    if isinstance(key, int):
-                        row = self.db.execute("""SELECT * FROM messages WHERE id=?
-                            AND body IS NOT NULL AND replaced_by IS NULL""", (key,)).fetchone()
-                        if row:
-                            highlighted[str(label)] = safe(record(row, label=str(label)))
+            recent = [safe(record(row)) for row in reversed(self.recent(12))]
 
-        latest_user = self.db.execute("""SELECT * FROM messages WHERE role='user'
-            AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
-        latest_assistant = self.db.execute("""SELECT * FROM messages WHERE role='assistant'
-            AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
-        recent = [safe(record(row)) for row in reversed(self.recent(12))]
+        highlighted: dict[str, dict] = {}
+        if isinstance(refs, dict):
+            for label, key in refs.items():
+                if isinstance(key, int):
+                    row = self.db.execute("""SELECT * FROM messages WHERE id=?
+                        AND body IS NOT NULL AND replaced_by IS NULL""", (key,)).fetchone()
+                    if row:
+                        highlighted[str(label)] = safe(record(row, label=str(label)))
+
+        latest_user = latest_assistant = None
+        if baseline is None:
+            latest_user = self.db.execute("""SELECT * FROM messages WHERE role='user'
+                AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
+            latest_assistant = self.db.execute("""SELECT * FROM messages WHERE role='assistant'
+                AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
         shared_notes: list[dict] = []
         scope = getattr(state, "scope", "session")
-        if root is not None and scope != "session":
+        # Shared notes have no session-local boundary. Keep the scope and recall
+        # commands after reset, not an unrelated store's last eight notes.
+        if baseline is None and root is not None and scope != "session":
             try:
                 with open_memory(shared_path(scope, root, cwd or Path(self.meta.get("cwd") or Path.cwd()))) as shared:
                     shared_notes = [safe(record(row)) for row in reversed(shared.recent(8))]
@@ -356,6 +424,8 @@ class Memory:
             },
             "recall": recall,
         }
+        if baseline is not None:
+            material['reset_after_message_id'] = baseline
         return _bound_material(material)
 
     def restore(self, key: int | None = None) -> list[dict]:

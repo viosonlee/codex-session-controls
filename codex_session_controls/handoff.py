@@ -83,9 +83,11 @@ Recall 节写明开关、模式、scope、旧 session ID、关键词和逐行可
 
 交接资料（JSON）
 """
+_RESET_SCOPE = """仅总结最近一次 :cs handoff reset 后的工作。以本周期证据为界，保留有效固定规则；除非用户在本周期明确重提，不要沿用此前的目标、进度、决定或待办。
+"""
 # The same instruction must also fit in a UserPromptSubmit interruption reminder.
 PROMPT_BYTES = 7500
-MATERIAL_BYTES = min(8000, PROMPT_BYTES - len(_PROMPT.encode()))
+MATERIAL_BYTES = min(8000, PROMPT_BYTES - len((_RESET_SCOPE + _PROMPT).encode()))
 
 
 def encode_material(material: dict) -> str:
@@ -93,7 +95,8 @@ def encode_material(material: dict) -> str:
 
 
 def render_handoff_prompt(material: dict) -> str:
-    return _PROMPT + encode_material(material)
+    scope = _RESET_SCOPE if 'reset_after_message_id' in material else ''
+    return scope + _PROMPT + encode_material(material)
 
 
 def _evidence(value: Any) -> str:

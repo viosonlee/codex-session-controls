@@ -66,8 +66,8 @@ sending it to the model:
 :cs handoff status          # show thresholds and current state
 :cs handoff now             # request a handoff after the next normal reply
 :cs handoff on|off
-:cs handoff show             # recover the latest local handoff
-:cs handoff reset           # start counting turns from zero without deleting history
+:cs handoff show            # recover or preview the current handoff
+:cs handoff reset           # restart turn counting and handoff evidence, not history
 
 :cs memory list
 :cs memory search 数据库
@@ -149,11 +149,22 @@ python3 -m codex_session_controls.cli benchmark
 - `:cs handoff status` shows both `epoch turns` (turns since the last reset
   against the trigger cutoff, normally 99) and `session turns` (the cumulative
   total). `:cs handoff reset` syncs available history before setting the new
-  baseline. It clears the pending handoff, not messages, snapshots or Codex
-  context. Turning handoff off and back on preserves that baseline.
+  turn and message baselines. Until there is new work, `:cs handoff show`
+  reports an empty period. Previews, manual and automatic handoffs use only
+  work recorded since the latest reset, including the first new goal and
+  any new decisions or pending work. Turning handoff off and back on preserves
+  both baselines. For sessions reset with an older version, run reset once
+  after upgrading to establish the message boundary.
+- Reset cancels the pending request but keeps messages, snapshots, ordinary
+  recall, pinned rules and the previous recovery file. The file is not shown
+  again after reset and is replaced on the next successful delivery. Late
+  messages with a known prior turn ID or a pre-reset timestamp are excluded
+  from handoff evidence. Reset does not clear Codex's own context.
 - Session-scope recall is copied into the handoff because a new session cannot
   access the old session database. Project and global scope handoffs include
-  the commands needed to select the shared scope and recall mode.
+  the commands needed to select the shared scope and recall mode. After reset,
+  shared notes remain searchable but are not automatically copied into the
+  handoff, since they belong to a separate history.
 
 ## Test
 

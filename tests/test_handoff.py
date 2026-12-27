@@ -104,6 +104,154 @@ class HandoffTests(unittest.TestCase):
         self.assertIn('answer three', execute_command('sid', 'handoff show', self.root))
         self.assertEqual(self.stop('four').get('decision'), 'block')
 
+    def test_reset_starts_empty_even_without_previous_messages_or_snapshot(self):
+        execute_command('sid', 'handoff reset', self.root)
+        shown = execute_command('sid', 'handoff show', self.root)
+        self.assertIn('当前交接周期暂无可用资料', shown)
+        self.assertNotIn(START_MARKER, shown)
+        with journal('sid', self.root) as memory:
+            memory.add('user', 'first task', 'first')
+        self.assertIn('first task', execute_command('sid', 'handoff show', self.root))
+        execute_command('sid', 'handoff reset', self.root)
+        self.assertNotIn('first task', execute_command('sid', 'handoff show', self.root))
+
+    def test_reset_isolates_show_manual_prompt_and_recovery_from_old_snapshot(self):
+        with journal('sid', self.root) as memory:
+            memory.add('user', 'oldgoal must keep oldconstraint', 'old')
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('old', 'oldwork decided oldplan next step oldtodo')
+        final = execute_command('sid', 'handoff show', self.root)
+        self.stop('old', final)
+        path = self.root / 'handoffs' / 'sid.md'
+        saved = path.read_bytes()
+        execute_command('sid', 'rule add pinned preference', self.root)
+        execute_command('sid', 'handoff reset', self.root)
+        self.assertIn('当前交接周期暂无可用资料', execute_command('sid', 'handoff show', self.root))
+        self.assertEqual(path.read_bytes(), saved)
+        with journal('sid', self.root) as memory:
+            memory.add('user', 'newgoal', 'new')
+            memory.add('assistant', 'newprogress', 'new')
+        shown = execute_command('sid', 'handoff show', self.root)
+        self.assertIn('newgoal', shown)
+        self.assertIn('newprogress', shown)
+        self.assertIn('pinned preference', shown)
+        self.assertNotIn('old', shown)
+        execute_command('sid', 'handoff now', self.root)
+        prompt = self.stop('next', 'newreply')['reason']
+        self.assertIn('handoff reset', prompt)
+        self.assertNotIn('oldgoal', prompt)
+        with journal('sid', self.root) as memory:
+            material = memory.meta['handoff_material']
+            self.assertEqual(material['goal']['text'], 'newgoal')
+            self.assertEqual(material['progress']['text'], 'newreply')
+            for key in ('decisions', 'constraints', 'pending'):
+                self.assertIsNone(material[key])
+            self.assertNotIn('old', str(material['recent_messages']))
+            self.assertNotIn('oldgoal', material['recall']['keywords'])
+            self.assertIn('oldgoal', str(memory.restore()))
+            self.assertTrue(memory.search('oldgoal', 1))
+        self.stop('next', 'missing markers')
+        recovered = execute_command('sid', 'handoff show', self.root)
+        self.assertIn('newreply', recovered)
+        self.assertNotIn('old', recovered)
+
+    def test_automatic_handoff_rebuilds_epoch_highlights_beyond_recent_window(self):
+        self.policy(turn_threshold=10, reserve_turns=1)
+        with journal('sid', self.root) as memory:
+            memory.add('user', 'stalegoal must keep stalelimit', 'prior')
+            memory.add('assistant', 'decided staleplan todo staletask', 'prior')
+            memory.snapshot('manual', 20)
+        execute_command('sid', 'handoff reset', self.root)
+        with journal('sid', self.root) as memory:
+            memory.add('user', 'currentgoal must keep limit', '0')
+            memory.add('assistant', 'decided newplan todo check', '0')
+            for i in range(1, 8):
+                memory.add('user', f'request {i}', str(i))
+                memory.add('assistant', f'answer {i}', str(i))
+            memory.snapshot('manual', 20)
+        result = self.stop('8')
+        self.assertEqual(result['decision'], 'block')
+        self.assertNotIn('stale', result['reason'])
+        with journal('sid', self.root) as memory:
+            material = memory.meta['handoff_material']
+            self.assertNotIn('currentgoal', str(material['recent_messages']))
+            self.assertEqual(material['goal']['text'], 'currentgoal must keep limit')
+            self.assertEqual(material['latest_request']['text'], 'request 7')
+            self.assertEqual(material['progress']['text'], 'answer 8')
+            self.assertEqual(material['constraints']['id'], material['goal']['id'])
+            self.assertEqual(material['decisions']['text'], 'decided newplan todo check')
+            self.assertEqual(material['pending']['id'], material['decisions']['id'])
+            self.assertEqual(material['turn_count'], 9)
+        self.stop('8', execute_command('sid', 'handoff show', self.root))
+        self.assertNotIn('stale', (self.root / 'handoffs' / 'sid.md').read_text())
+
+    def test_reset_excludes_late_old_turns_and_keeps_manual_request_armed(self):
+        self.stop('old', 'prior reply')
+        with journal('sid', self.root) as memory:
+            memory.mark_turn_completed('completion-only')
+        execute_command('sid', 'handoff reset', self.root)
+        execute_command('sid', 'handoff now', self.root)
+        self.assertEqual(self.stop('old', 'late retry'), {})
+        self.assertIn('state: armed', execute_command('sid', 'handoff status', self.root))
+        log = self.root / 'rollout.jsonl'
+        log.write_text(json.dumps({'type': 'event_msg', 'payload': {
+            'type': 'agent_message', 'turn_id': 'completion-only', 'message': 'late transcript'}}) + '\n')
+        result = self.stop('new', 'current reply', transcript_path=str(log), stop_hook_active=True)
+        self.assertIn('systemMessage', result)
+        shown = execute_command('sid', 'handoff show', self.root)
+        self.assertIn('current reply', shown)
+        self.assertNotIn('late', shown)
+        with journal('sid', self.root) as memory:
+            self.assertTrue(memory.search('late', 2))
+            self.assertEqual(memory.meta['handoff_material']['turn_count'], 1)
+
+    def test_reset_filters_delayed_rollout_without_losing_legacy_messages(self):
+        log = self.root / 'rollout.jsonl'
+        def line(kind, body, **extra):
+            return json.dumps({'type': 'event_msg', 'payload': {'type': kind, 'message': body}, **extra}) + '\n'
+        tail = line('agent_message', 'prior tail', timestamp='2001-01-01T00:00:00Z')
+        log.write_text(line('user_message', 'prior prompt') + tail[:-1])
+        execute_command('sid', 'handoff reset', self.root, transcript_path=str(log))
+        # The last line was incomplete at reset. Its timestamp, unlike its new
+        # journal ID, still identifies it as pre-reset history.
+        with log.open('a') as stream:
+            stream.write('\n' + line('user_message', 'current prompt'))
+        self.stop('current', 'current reply', transcript_path=str(log))
+        shown = execute_command('sid', 'handoff show', self.root)
+        self.assertIn('current prompt', shown)
+        self.assertIn('current reply', shown)
+        self.assertNotIn('prior', shown)
+        self.assertIn('prior tail', execute_command('sid', 'memory list', self.root))
+
+    def test_reset_rejects_previous_final_while_waiting_for_transcript_reply(self):
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('old', 'previous reply')
+        previous = execute_command('sid', 'handoff show', self.root)
+        execute_command('sid', 'handoff reset', self.root)
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('new', 'current reply')
+        final = execute_command('sid', 'handoff show', self.root)
+        self.assertEqual(self.stop('old', previous), {})
+        self.assertIn('state: requested', execute_command('sid', 'handoff status', self.root))
+        with journal('sid', self.root) as memory:
+            memory.add('assistant', final, 'new')
+            memory.add('assistant', previous, 'old')
+            memory.add('assistant', previous, created='2001-01-01T00:00:00Z')
+        self.assertEqual(handle({'hook_event_name': 'Stop', 'session_id': 'sid'}, self.root), {})
+        self.assertIn('state: delivered', execute_command('sid', 'handoff status', self.root))
+        self.assertEqual(execute_command('sid', 'handoff show', self.root), final)
+
+    def test_reset_does_not_copy_shared_history_or_disable_shared_recall(self):
+        execute_command('sid', 'scope project', self.root, cwd=self.root)
+        execute_command('sid', 'memory set design staleproject', self.root, cwd=self.root)
+        self.assertIn('staleproject', execute_command('sid', 'handoff show', self.root, cwd=self.root))
+        execute_command('sid', 'handoff reset', self.root, cwd=self.root)
+        self.stop('new', 'new work', cwd=str(self.root))
+        shown = execute_command('sid', 'handoff show', self.root, cwd=self.root)
+        self.assertNotIn('staleproject', shown)
+        self.assertIn(':cs scope project', shown)
+        self.assertIn('staleproject', execute_command('sid', 'memory list', self.root, cwd=self.root))
+
     def test_repeated_reset_and_reenable_keep_latest_baseline(self):
         self.policy(turn_threshold=3, reserve_turns=1)
         self.stop('one')
@@ -114,8 +262,12 @@ class HandoffTests(unittest.TestCase):
         status = execute_command('sid', 'handoff on', self.root)
         self.assertIn('baseline turn: 2', status)
         self.assertIn('epoch turns: 0 / 2', status)
+        self.assertIn('当前交接周期暂无可用资料', execute_command('sid', 'handoff show', self.root))
         self.assertEqual(self.stop('three'), {})
-        self.assertEqual(self.stop('four').get('decision'), 'block')
+        prompt = self.stop('four')['reason']
+        self.assertIn('answer three', prompt)
+        self.assertNotIn('answer two', prompt)
+        self.assertNotIn('answer one', prompt)
 
     def test_existing_baseline_without_epoch_timestamp_survives_stop(self):
         self.policy(turn_threshold=3, reserve_turns=1)

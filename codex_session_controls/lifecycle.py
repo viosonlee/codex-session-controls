@@ -65,16 +65,15 @@ def _manual_required(memory: Memory, reason: str) -> dict:
 
 def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, message: str | None) -> dict:
     """Run the bounded two-Stop handoff protocol."""
+    # A pre-reset retry must not consume a new request or its final reply.
+    if memory.is_prior_handoff_turn(event.get('turn_id')):
+        return {}
     active = bool(event.get('stop_hook_active'))
     current = memory.meta.get('handoff_state', 'idle')
     if isinstance(message, str) and not message.strip():
         message = None
     if message is None and current == 'requested':
-        row = memory.db.execute("""SELECT body FROM messages WHERE role='assistant'
-            AND id>? AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""",
-            (memory.meta.get('handoff_baseline_message_id', 0),)).fetchone()
-        if row:
-            message = row['body']
+        message = memory.latest_handoff_reply()
     if current == 'requested':
         recall = memory.meta.get('handoff_material', {}).get('recall')
         if message and is_handoff_output(message, recall):

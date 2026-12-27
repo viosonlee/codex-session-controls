@@ -270,6 +270,7 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             rollout = transcript_path or meta.get('cursor', {}).get('path') or find_rollout(session_id)
             sync(memory, rollout, session_id, paused=state.compression.mode == 'native')
             total, _ = memory.turn_stats()
+            memory.reset_handoff_material()
             for key in ('handoff_trigger', 'handoff_snapshot_id', 'handoff_requested_turn',
                         'handoff_completed_at', 'handoff_output_path', 'handoff_error',
                         'handoff_baseline_message_id', 'handoff_baseline_turn', 'handoff_material'):
@@ -285,6 +286,9 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             if not isinstance(material, dict):
                 material = memory.handoff_material(meta.get('handoff_snapshot_id'), state, root,
                                                    cwd=cwd or Path.cwd())
+            if ('reset_after_message_id' in material and not material['goal']
+                    and not material['progress']):
+                return '当前交接周期暂无可用资料。请在产生新的会话内容后再次执行 :cs handoff show。'
             return render_deterministic_handoff(material)
         return _handoff_status(state, memory)
 
