@@ -146,6 +146,12 @@ python3 -m codex_session_controls.cli benchmark
   again in the same epoch. Missing markers or an active stop hook switch the
   session to manual recovery. Use `:cs handoff show` to recover the
   deterministic local version.
+- The complete `Stop` handoff prompt, including reset instructions and JSON,
+  is limited to 7,500 UTF-8 bytes. Only the model's copy is trimmed: duplicate
+  history, shared notes, older messages and keywords go before highlights.
+  If pinned rules, recall settings and essential evidence still cannot fit,
+  the hook requests manual recovery with `:cs handoff show` instead of blocking
+  or shortening rules. The frozen local evidence is unchanged.
 - `:cs handoff status` shows both `epoch turns` (turns since the last reset
   against the trigger cutoff, normally 99) and `session turns` (the cumulative
   total). `:cs handoff reset` syncs available history before setting the new

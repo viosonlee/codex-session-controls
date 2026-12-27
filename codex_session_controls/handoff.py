@@ -1,6 +1,7 @@
 """The handoff contract shared by the continuation, recovery and saved file."""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -85,18 +86,85 @@ Recall 节写明开关、模式、scope、旧 session ID、关键词和逐行可
 """
 _RESET_SCOPE = """仅总结最近一次 :cs handoff reset 后的工作。以本周期证据为界，保留有效固定规则；除非用户在本周期明确重提，不要沿用此前的目标、进度、决定或待办。
 """
-# The same instruction must also fit in a UserPromptSubmit interruption reminder.
+# Limit the complete Stop reason, not the evidence saved for local recovery.
 PROMPT_BYTES = 7500
-MATERIAL_BYTES = min(8000, PROMPT_BYTES - len((_RESET_SCOPE + _PROMPT).encode()))
+# Prefer manual recovery to reducing a long highlight to a few characters.
+_MIN_HIGHLIGHT_CHARS = 32
 
 
 def encode_material(material: dict) -> str:
     return json.dumps(material, ensure_ascii=False, separators=(",", ":"))
 
 
-def render_handoff_prompt(material: dict) -> str:
-    scope = _RESET_SCOPE if 'reset_after_message_id' in material else ''
-    return scope + _PROMPT + encode_material(material)
+def _cap_highlights(originals: list[tuple[dict, str]], length: int) -> None:
+    for row, text in originals:
+        # Replacing at least three characters with a UTF-8 ellipsis cannot
+        # increase the serialized size, even for plain ASCII.
+        row['text'] = text[:length] + '…' if len(text) - length >= 3 else text
+
+
+def _trim_prompt_material(material: dict, budget: int) -> dict:
+    """Reduce only the model's copy. Never shorten rules or recall commands."""
+    data = deepcopy(material)
+    data['truncated'] = True
+
+    def fits() -> bool:
+        return len(encode_material(data).encode()) <= budget
+
+    core = [data[key] for key in ('goal', 'latest_request', 'progress', 'constraints', 'pending')
+            if data.get(key)]
+    decisions = [data['decisions']] if data.get('decisions') else []
+    covered = {row['id'] for row in core + decisions if 'id' in row}
+    recent = data.get('recent_messages', [])
+    for row in recent.copy():
+        if row.get('id') in covered:
+            recent.remove(row)
+            if fits():
+                return data
+
+    # Keep the newest notes and messages and the original keyword prefix.
+    keywords = data.get('recall', {}).get('keywords', [])
+    for items, index in ((data.get('shared_notes', []), 0), (recent, 0), (keywords, -1)):
+        while items:
+            items.pop(index)
+            if fits():
+                return data
+
+    # Shorten decisions before core evidence. Within a tier, find the largest
+    # common prefix length that fits after JSON escaping and UTF-8 encoding.
+    for group in (decisions, core):
+        originals = [(row, row['text']) for row in group if row.get('text')]
+        if not originals:
+            continue
+        low, high = _MIN_HIGHLIGHT_CHARS, max(len(text) for _, text in originals)
+        _cap_highlights(originals, low)
+        if not fits():
+            continue
+        while low < high:
+            mid = (low + high + 1) // 2
+            _cap_highlights(originals, mid)
+            if fits():
+                low = mid
+            else:
+                high = mid - 1
+        _cap_highlights(originals, low)
+        break
+    return data
+
+
+def render_handoff_prompt(material: dict) -> str | None:
+    """Return a bounded Stop reason, or None if safe recovery must be manual."""
+    prefix = (_RESET_SCOPE if 'reset_after_message_id' in material else '') + _PROMPT
+    budget = PROMPT_BYTES - len(prefix.encode())
+    encoded = encode_material(material)
+    if len(encoded.encode()) > budget:
+        # Rules have no individual size limit. Avoid repeatedly serializing an
+        # oversized rule set that cannot fit even without any other evidence.
+        if len(encode_material({'rules': material.get('rules', [])}).encode()) > budget:
+            return None
+        encoded = encode_material(_trim_prompt_material(material, budget))
+    prompt = prefix + encoded
+    return prompt if len(prompt.encode()) <= PROMPT_BYTES else None
 
 
 def _evidence(value: Any) -> str:

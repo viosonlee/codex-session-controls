@@ -57,10 +57,10 @@ def should_trigger_handoff(memory: Memory, state: SessionState) -> bool:
     return _usage_trigger(memory, state) is not None
 
 
-def _manual_required(memory: Memory, reason: str) -> dict:
+def _manual_required(memory: Memory, reason: str, *, message: str = '交接回复未通过格式检查') -> dict:
     memory.meta['handoff_state'] = 'manual_required'
     memory.meta['handoff_error'] = reason
-    return {'systemMessage': '交接回复未通过格式检查，请使用 :cs handoff show 获取可复制版本。'}
+    return {'systemMessage': f'{message}，请使用 :cs handoff show 获取可复制版本。'}
 
 
 def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, message: str | None) -> dict:
@@ -121,7 +121,6 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
     material = memory.handoff_material(snapshot_id, state, root, Path(event.get('cwd') or Path.cwd()))
     attempts = int(memory.meta.get('handoff_attempts', 0)) + 1
     memory.meta.update(
-        handoff_state='requested',
         handoff_epoch=max(1, int(memory.meta.get('handoff_epoch', 0))),
         handoff_epoch_started_at=memory.meta.get('handoff_epoch_started_at') or utc_now(),
         handoff_attempts=attempts,
@@ -133,7 +132,12 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
         handoff_material=material,
         handoff_baseline_turn=int(memory.meta.get('turn_count', 0)),
     )
-    return {'decision': 'block', 'reason': render_handoff_prompt(material)}
+    prompt = render_handoff_prompt(material)
+    if prompt is None:
+        return _manual_required(memory, 'handoff prompt exceeds UTF-8 byte budget',
+                                message='交接提示词超出长度预算，已保留本地交接资料')
+    memory.meta['handoff_state'] = 'requested'
+    return {'decision': 'block', 'reason': prompt}
 
 
 def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Path) -> list[dict]:

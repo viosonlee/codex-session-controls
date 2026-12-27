@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from codex_session_controls import handoff
 from codex_session_controls.commands import execute_command
 from codex_session_controls.handoff import START_MARKER
 from codex_session_controls.hook import dispatch
@@ -56,6 +57,124 @@ class HandoffTests(unittest.TestCase):
     def stop(self, turn, message=None, **kwargs):
         return handle(dict(hook_event_name='Stop', session_id='sid', turn_id=turn,
                            last_assistant_message=message or f'answer {turn}', **kwargs), self.root)
+
+    def test_prompt_uses_actual_template_at_exact_limit_and_one_byte_over(self):
+        for reset in (False, True):
+            with self.subTest(reset=reset):
+                material = {'rules': [{'id': 1, 'text': '保留规则'}],
+                            'recent_messages': [{'id': 2, 'text': '中文🎯"\\\n'}]}
+                prefix = handoff._PROMPT
+                if reset:
+                    material['reset_after_message_id'] = 0
+                    prefix = handoff._RESET_SCOPE + prefix
+                remaining = handoff.PROMPT_BYTES - len((prefix + handoff.encode_material(material)).encode())
+                material['recent_messages'][0]['text'] += 'a' * remaining
+                exact = prefix + handoff.encode_material(material)
+                self.assertEqual(len(exact.encode()), 7500)
+                self.assertEqual(handoff.render_handoff_prompt(material), exact)
+
+                material['recent_messages'][0]['text'] += 'b'
+                before = handoff.encode_material(material)
+                prompt = handoff.render_handoff_prompt(material)
+                self.assertTrue(prompt.startswith(prefix))
+                self.assertLessEqual(len(prompt.encode()), handoff.PROMPT_BYTES)
+                sent = json.loads(prompt[len(prefix):])
+                self.assertTrue(sent['truncated'])
+                self.assertEqual(sent['recent_messages'], [])
+                self.assertEqual(sent['rules'], material['rules'])
+                self.assertEqual(handoff.encode_material(material), before)
+
+    def test_prompt_removes_duplicate_then_notes_old_messages_and_keywords(self):
+        goal = {'id': 3, 'text': 'goal'}
+        older = {'id': 1, 'text': 'earlier'}
+        newer = {'id': 2, 'text': 'later'}
+        notes = [{'id': 3, 'text': 'unrelated shared note'}]
+        material = {'goal': goal, 'recent_messages': [older, newer, goal], 'shared_notes': notes,
+                    'recall': {'keywords': ['first', 'last'], 'commands': [':cs recall auto']}}
+        for recent, shared, keywords in [([older, newer], notes, ['first', 'last']),
+                                        ([older, newer], [], ['first', 'last']),
+                                        ([newer], [], ['first', 'last']),
+                                        ([], [], ['first'])]:
+            expected = dict(material, truncated=True, recent_messages=recent, shared_notes=shared,
+                            recall=dict(material['recall'], keywords=keywords))
+            prompt = handoff._PROMPT + handoff.encode_material(expected)
+            with self.subTest(expected=expected), patch.object(handoff, 'PROMPT_BYTES', len(prompt.encode())):
+                self.assertEqual(handoff.render_handoff_prompt(material), prompt)
+
+    def test_final_check_requires_room_for_rules_and_essential_evidence_together(self):
+        material = {'rules': [{'id': 1, 'text': '保留规则'}],
+                    'recall': {'scope': 'project', 'old_session_id': 'sid',
+                               'commands': [':cs scope project', ':cs recall auto']},
+                    'goal': {'id': 2, 'text': '🎯' * 360}}
+        minimum = dict(material, goal={'id': 2, 'text': '🎯' * handoff._MIN_HIGHLIGHT_CHARS + '…'},
+                       truncated=True)
+        prompt = handoff._PROMPT + handoff.encode_material(minimum)
+        with patch.object(handoff, 'PROMPT_BYTES', len(prompt.encode())):
+            self.assertEqual(handoff.render_handoff_prompt(material), prompt)
+        with patch.object(handoff, 'PROMPT_BYTES', len(prompt.encode()) - 1):
+            self.assertIsNone(handoff.render_handoff_prompt(material))
+        self.assertEqual(material['goal']['text'], '🎯' * 360)
+
+    def test_long_handoff_trims_only_prompt_and_preserves_reset_and_recovery(self):
+        self.policy(turn_threshold=2, reserve_turns=1)
+        execute_command('sid', 'rule add 始终保留此规则', self.root)
+        for turn in ('automatic', 'manual'):
+            prefix = handoff._PROMPT
+            if turn == 'manual':
+                execute_command('sid', 'handoff reset', self.root)
+                execute_command('sid', 'handoff now', self.root)
+                prefix = handoff._RESET_SCOPE + prefix
+            query = (turn + '必须验证' + '中文🎯"\\\n' * 60)[:360]
+            reply = ('决定下一步' + '进度🧪' * 120)[:360]
+            handle(dict(hook_event_name='UserPromptSubmit', session_id='sid', turn_id=turn,
+                        prompt=query), self.root)
+            result = self.stop(turn, reply)
+            self.assertEqual(result['decision'], 'block')
+            prompt = result['reason']
+            self.assertTrue(prompt.startswith(prefix))
+            self.assertLessEqual(len(prompt.encode()), handoff.PROMPT_BYTES)
+            sent = json.loads(prompt[len(prefix):])
+            with journal('sid', self.root) as memory:
+                frozen = memory.meta['handoff_material']
+                self.assertEqual(memory.meta['handoff_state'], 'requested')
+            self.assertGreater(len((prefix + handoff.encode_material(frozen)).encode()), handoff.PROMPT_BYTES)
+            self.assertTrue(sent['truncated'])
+            self.assertEqual(sent['rules'], frozen['rules'])
+            self.assertEqual(sent['recall'], dict(frozen['recall'], keywords=[]))
+            self.assertEqual(frozen['goal']['text'], query)
+            self.assertTrue(sent['goal']['text'].startswith(turn))
+            self.assertTrue(sent['goal']['text'].endswith('…'))
+            self.assertLess(len(sent['decisions']['text']), len(sent['progress']['text']))
+            if turn == 'manual':
+                self.assertNotIn('automatic', prompt)
+                self.assertEqual(sent['reset_after_message_id'], frozen['reset_after_message_id'])
+            final = execute_command('sid', 'handoff show', self.root)
+            self.assertIn('\n'.join('> ' + line for line in query.splitlines()), final)
+            self.assertEqual(self.stop(turn, final), {})
+            saved = (self.root / 'handoffs' / 'sid.md').read_text()
+            self.assertIn(handoff.encode_material(frozen), saved)
+            self.assertEqual(execute_command('sid', 'handoff show', self.root), final)
+
+    def test_unfit_rules_require_manual_recovery_without_block_or_retry(self):
+        self.policy(turn_threshold=2, reserve_turns=1)
+        rule = '不可丢失的规则' * 450
+        execute_command('sid', 'rule add ' + rule, self.root)
+        result = self.stop('first', 'original work')
+        self.assertEqual(set(result), {'systemMessage'})
+        self.assertIn('交接提示词超出长度预算', result['systemMessage'])
+        self.assertIn(':cs handoff show', result['systemMessage'])
+        self.assertNotIn('不可丢失', result['systemMessage'])
+        self.assertEqual(self.stop('next', 'unrelated work'), {})
+        with journal('sid', self.root) as memory:
+            self.assertEqual(memory.meta['handoff_state'], 'manual_required')
+            self.assertEqual(memory.meta['handoff_attempts'], 1)
+            self.assertIn('budget', memory.meta['handoff_error'])
+            self.assertNotIn('不可丢失', memory.meta['handoff_error'])
+            self.assertEqual(memory.meta['handoff_material']['rules'][0]['text'], rule)
+        shown = execute_command('sid', 'handoff show', self.root)
+        self.assertIn(rule, shown)
+        self.assertIn('original work', shown)
+        self.assertNotIn('unrelated work', shown)
 
     def test_reset_before_first_handoff_counts_only_new_distinct_turns(self):
         self.policy(turn_threshold=4, reserve_turns=1)
