@@ -82,13 +82,13 @@ class HandoffRedactionTests(unittest.TestCase):
             frozen.pop('redaction_version', None)
             frozen['truncated'] = True
             frozen['recall']['keywords'] = ['oldcanary']
-            self.assertEqual(memory.frozen_handoff_material()['recall']['keywords'], ['safe', 'progress'])
+            self.assertEqual(memory.frozen_handoff_material('sid')['recall']['keywords'], ['safe', 'progress'])
             frozen['recent_messages'] = []
-            clean = memory.frozen_handoff_material()
+            clean = memory.frozen_handoff_material('sid')
             self.assertEqual(clean['recall']['keywords'], [])
             self.assertNotIn('redaction_version', frozen)
             frozen['redaction_version'] = True  # Not a trusted version number.
-            self.assertEqual(memory.frozen_handoff_material()['recall']['keywords'], [])
+            self.assertEqual(memory.frozen_handoff_material('sid')['recall']['keywords'], [])
         preview = self.command('handoff show')
         self.assertNotIn('oldcanary', preview)
         self.assertEqual(self.stop(preview), {})

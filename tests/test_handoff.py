@@ -173,6 +173,39 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(self.stop(turn, preview), {})
                 self.assertEqual(execute_command('sid', 'handoff show', self.root), preview)
 
+    def test_foreign_frozen_material_cannot_override_file_or_local_recovery(self):
+        execute_command('other', 'handoff now', self.root)
+        handle(dict(hook_event_name='Stop', session_id='other', turn_id='t',
+                    last_assistant_message='foreign-progress'), self.root)
+        with journal('other', self.root) as other:
+            foreign = other.meta['handoff_material']
+
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('t', 'local-progress')
+        self.assertEqual(self.stop('t', VALID_HANDOFF), {})
+        with journal('sid', self.root) as memory:
+            original = memory.meta['handoff_material']
+        for changed in (foreign, dict(original, snapshot_id=-1),
+                        dict(original, recall=dict(original['recall'], old_session_id='other'))):
+            with journal('sid', self.root) as memory:
+                memory.meta['handoff_material'] = changed
+            self.assertEqual(execute_command('sid', 'handoff show', self.root), VALID_HANDOFF)
+
+        handoff.handoff_path(self.root, 'sid').unlink()
+        with journal('sid', self.root) as memory:
+            memory.meta['handoff_material'] = foreign
+        recovered = execute_command('sid', 'handoff show', self.root)
+        self.assertIn('local-progress', recovered)
+        self.assertNotIn('foreign-progress', recovered)
+        self.assertNotIn('旧 session ID other', recovered)
+
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('next', 'new local work')
+        with journal('sid', self.root) as memory:
+            memory.meta['handoff_material'] = foreign
+        self.assert_manual(self.stop('next', VALID_HANDOFF), 'missing_material', '交接资料')
+        self.assertFalse(handoff.handoff_path(self.root, 'sid').exists())
+
     def test_saved_final_survives_absent_or_corrupt_database_material(self):
         execute_command('sid', 'handoff now', self.root)
         self.stop('t', 'journal progress')

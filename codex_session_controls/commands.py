@@ -290,7 +290,7 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             saved = read_handoff(root, session_id, meta)
             if saved:
                 return saved
-            material = memory.frozen_handoff_material()
+            material = memory.frozen_handoff_material(session_id)
             if material is None:
                 material = memory.handoff_material(meta.get('handoff_snapshot_id'), state, root,
                                                    cwd=cwd or Path.cwd())

@@ -10,7 +10,7 @@ import re
 import sqlite3
 from typing import Iterator, NamedTuple
 
-from .handoff import marked, usable_handoff_material
+from .handoff import marked, matches_handoff_request
 from .redaction import REDACTION_VERSION, has_current_redaction, redact, redact_fields
 from .state import Compression, session_path, utc_now
 
@@ -427,10 +427,10 @@ class Memory:
             material['reset_after_message_id'] = baseline
         return _bound_material(_prepare_handoff(material))
 
-    def frozen_handoff_material(self) -> dict | None:
+    def frozen_handoff_material(self, session_id: str) -> dict | None:
         """Recheck evidence frozen by older versions before exporting it."""
         material = self.meta.get('handoff_material')
-        if not usable_handoff_material(material):
+        if not matches_handoff_request(material, session_id, self.meta):
             return None
         return _prepare_handoff(material)
 

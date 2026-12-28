@@ -381,6 +381,16 @@ def save_handoff(root: Path, session_id: str, *, trigger: str | None,
     return path
 
 
+def matches_handoff_request(material: dict | None, session_id: str, meta: dict) -> bool:
+    """Only evidence belonging to the same session and snapshot can be used."""
+    snapshot = meta.get("handoff_snapshot_id")
+    return (usable_handoff_material(material)
+            and type(snapshot) is int and type(material.get("snapshot_id")) is int
+            and material["snapshot_id"] == snapshot
+            and material.get("session_id") == session_id
+            and material["recall"]["old_session_id"] == session_id)
+
+
 def read_handoff(root: Path, session_id: str, meta: dict) -> str | None:
     """Only show a final answer belonging to the current completed request."""
     if meta.get("handoff_state") != "delivered":
@@ -409,11 +419,8 @@ def read_handoff(root: Path, session_id: str, meta: dict) -> str | None:
         return None
     try:
         material = json.loads(encoded)
-        if (not usable_handoff_material(material)
+        if (not matches_handoff_request(material, session_id, meta)
                 or not has_current_redaction(material)
-                or material.get("session_id") != session_id
-                or material.get("snapshot_id") != snapshot
-                or material["recall"]["old_session_id"] != session_id
                 or redact_fields(material) != material):
             return None
     except (ValueError, RecursionError):
@@ -422,7 +429,7 @@ def read_handoff(root: Path, session_id: str, meta: dict) -> str | None:
     # Conflicting intact copies are not evidence of a safe upgrade: the reply
     # could still contain unlabelled keywords from a different or older copy.
     frozen = meta.get("handoff_material")
-    if usable_handoff_material(frozen) and frozen != material:
+    if matches_handoff_request(frozen, session_id, meta) and frozen != material:
         return None
     final = redact(final.strip())
     return final if is_handoff_output(final, material["recall"]) else None

@@ -74,7 +74,7 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
     active = bool(event.get('stop_hook_active'))
     current = memory.meta.get('handoff_state', 'idle')
     if current == 'requested':
-        material = memory.frozen_handoff_material()
+        material = memory.frozen_handoff_material(state.session_id)
         if material is None:
             return _manual_required(memory, 'missing_material')
         if not isinstance(message, str) or not message.strip():
