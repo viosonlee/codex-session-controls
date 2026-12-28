@@ -88,6 +88,34 @@ class HandoffFormatTests(unittest.TestCase):
                 self.assertFalse(handoff.is_handoff_output(reply, self.recall))
                 self.assertEqual(handoff.validate_handoff_output(reply, self.recall).error_code, error)
 
+    def test_recall_binds_the_switch_and_id_to_their_own_fields(self):
+        def reply(details):
+            return VALID_HANDOFF.replace('Recall: auto; scope: session; old session ID: sid', details)
+
+        for details in (
+            'recall 关闭，模式 auto\nscope session\n旧 session ID sid\n:cs recall auto',
+            'Recall: disabled; mode: auto; scope: session; old session ID: sid',
+            'Recall: auto; scope: session; old session ID: wrong\n- 检索关键词 sid',
+            'Recall: auto; scope: session; old session ID: wrong; keywords: sid',
+            'Recall: auto; scope: session; old session ID: wrong\n旧 session ID sid',
+            'Recall: auto; scope: session; old session ID: sid\n:cs scope sessions',
+            'Recall: auto; scope: session; old session ID: sid\n:cs recall unknown',
+        ):
+            with self.subTest(details=details):
+                self.assertEqual(handoff.validate_handoff_output(reply(details), self.recall).error_code,
+                                 'invalid_recall')
+
+        self.assertTrue(handoff.is_handoff_output(
+            reply('Recall: enabled (auto); scope: session; old session ID: sid.'), self.recall))
+        disabled = dict(self.recall, enabled=False)
+        self.assertFalse(handoff.is_handoff_output(
+            reply('recall 开启，模式 auto\nscope session\n旧 session ID sid\n:cs recall off'), disabled))
+        self.assertTrue(handoff.is_handoff_output(
+            reply('recall 关闭，模式 auto\nscope session\n旧 session ID sid'), disabled))
+        self.assertTrue(handoff.is_handoff_output(
+            reply('**Recall**: on; mode=auto; scope: session; old_session_id: `sid`\n'
+                  'keywords: scope project, recall deep, session ID wrong'), self.recall))
+
     def test_renderer_output_uses_frozen_recall_and_ignores_quoted_notes(self):
         for scope in ('session', 'project', 'global'):
             for mode in ('auto', 'deep', 'passive', 'off'):
@@ -119,6 +147,31 @@ class HandoffTests(unittest.TestCase):
             values = {**state.handoff.__dict__, 'enabled': True, **changes}
             state.handoff = HandoffPolicy(**values)
         update_state('sid', change, self.root)
+
+    def test_wrong_recall_fields_fail_the_final_stop(self):
+        for before, after in (('recall 开启', 'recall 关闭'),
+                              ('旧 session ID sid', '旧 session ID wrong\n关键词 sid')):
+            with self.subTest(before=before):
+                execute_command('sid', 'handoff now', self.root)
+                self.stop('t', 'progress')
+                preview = execute_command('sid', 'handoff show', self.root)
+                self.assertIn(before, preview)
+                self.assert_manual(self.stop('t', preview.replace(before, after)), 'invalid_recall', 'Recall')
+
+    def test_symbol_only_evidence_round_trips_through_show_stop_and_file(self):
+        for i, value in enumerate(('👍', '...', '？！', '```', '✅\n🎯')):
+            with self.subTest(value=value):
+                execute_command('sid', 'handoff reset', self.root)
+                turn = f'symbol-{i}'
+                with journal('sid', self.root) as memory:
+                    memory.add('user', value, turn)
+                execute_command('sid', 'handoff now', self.root)
+                self.assertEqual(self.stop(turn, 'progress')['decision'], 'block')
+                preview = execute_command('sid', 'handoff show', self.root)
+                self.assertIn('> ' + value.replace('\n', '\n> '), preview)
+                self.assertTrue(handoff.is_handoff_output(preview, HandoffFormatTests.recall))
+                self.assertEqual(self.stop(turn, preview), {})
+                self.assertEqual(execute_command('sid', 'handoff show', self.root), preview)
 
     def test_corrupt_saved_final_falls_back_to_frozen_material(self):
         execute_command('sid', 'handoff now', self.root)

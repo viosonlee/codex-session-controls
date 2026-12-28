@@ -68,34 +68,65 @@ def clear_handoff_error(meta: dict) -> None:
 
 
 def _recall_matches(text: str, recall: dict | None) -> bool:
-    # Quoted shared notes may contain examples for unrelated settings.
-    details = "\n".join(line for line in text.splitlines() if not line.startswith(">"))
+    # Quoted notes and keyword lists are evidence, not declarations.
+    details = "\n".join(
+        re.split(r"(?:^[-*]?\s*|[;；,，]\s*)(?:检索关键词|关键词|keywords?\b)", line,
+                 maxsplit=1, flags=re.I)[0]
+        for line in text.splitlines() if not line.startswith(">")
+    )
     if not re.search(r"\brecall\b", details, re.I | re.A) or not re.search(r"\bscope\b", details, re.I | re.A):
         return False
     if recall is None:
         return True
-    if not isinstance(recall, dict) or not isinstance(recall.get('enabled'), bool):
+    if not isinstance(recall, dict) or not isinstance(recall.get("enabled"), bool):
         return False
 
-    # Bind each value to its label. In particular, "old session ID" must not
-    # satisfy "scope: session", and conflicting commands must not pass.
-    separator = r"""[\s:=：*~`'"()（）为是]+"""
+    # Bind each value to its own label, keeping identifiers case-sensitive.
+    separator = r"""[ \t:=：*~`'"()（）为是]+"""
 
     def values(label: str, choices: str) -> set[str]:
-        pattern = rf"(?:{label}){separator}({choices})(?![\w-])"
-        return set(re.findall(pattern, details.lower(), re.A))
+        pattern = rf"(?<![a-z0-9_])(?:{label}){separator}({choices})(?![a-z0-9_-])"
+        return set(re.findall(pattern, details, re.I))
 
-    scopes = values(r"\bscope\b", "session|project|global")
-    modes = values(r"\brecall\b(?:[\s:：]*(?:开启|关闭|enabled|disabled|on))?", "auto|passive|deep|off")
-    # The disabled renderer also mentions the stored mode, which is not active.
-    if recall.get("enabled"):
-        modes |= values(r"\bmode\b|模式", "auto|passive|deep|off")
-    expected = recall.get("mode") if recall.get("enabled") else "off"
+    ids = values(r"(?:old[ _-]+|旧\s*)?(?:session|会话)[ _-]*id", r"[\w.-]+")
     previous = recall.get("old_session_id")
-    return (isinstance(recall.get("scope"), str) and scopes == {recall["scope"]}
-            and isinstance(expected, str) and modes == {expected}
-            and isinstance(previous, str) and bool(previous)
-            and re.search(rf"(?<![\w.-]){re.escape(previous)}(?![\w-]|\.\w)", details) is not None)
+    if not isinstance(previous, str) or not previous or not ids:
+        return False
+    if any(item not in (previous, previous + ".") for item in ids):
+        return False
+    scope = recall.get("scope")
+    scopes = values(r"scope", "session|project|global")
+    if not isinstance(scope, str) or {item.lower() for item in scopes} != {scope}:
+        return False
+
+    enabled = recall["enabled"]
+    expected = recall.get("mode") if enabled else "off"
+    # Commands are optional, but an invalid or conflicting one is not actionable.
+    for field, arg in re.findall(r":cs[ \t]+(recall|scope)\b([^`\n]*)", details.lower()):
+        allowed = (scope,) if field == "scope" else ((expected, "on") if enabled else ("off",))
+        if arg.strip() not in allowed:
+            return False
+
+    switches = {word.lower() for word in values(
+        r"recall", "on|enabled|开启|off|disabled|关闭|auto|passive|deep")}
+    modes = {word.lower() for word in values(r"mode|模式", "auto|passive|deep|off")}
+    disabled = {"off", "disabled", "关闭"}
+    if not enabled:
+        # A disabled session may still mention its stored (inactive) mode.
+        return bool(switches) and switches <= disabled and all(
+            mode in ("off", recall.get("mode")) for mode in modes)
+    if switches & disabled or not isinstance(expected, str):
+        return False
+    modes.update(switches & {"auto", "passive", "deep"})
+    # Support short forms such as "Recall: enabled (auto)" without a separate mode label.
+    if switches & {"on", "enabled", "开启"}:
+        modes.update(word.lower() for word in values(
+            rf"recall{separator}(?:on|enabled|开启)", "auto|passive|deep"))
+    return modes == {expected}
+
+
+def _has_section_content(text: str) -> bool:
+    return bool(re.search(r"\w", re.sub(r"^```.*$", "", text, flags=re.M)))
 
 
 def validate_handoff_output(value: str | None, recall: dict | None = None) -> HandoffValidation:
@@ -116,7 +147,7 @@ def validate_handoff_output(value: str | None, recall: dict | None = None) -> Ha
     for heading, start, end in zip(_ORDER, indices, indices[1:] + [len(lines)], strict=True):
         text = "\n".join(lines[start + 1:end]).strip()
         # The progress heading is a container for the three required subsections.
-        if heading != HEADINGS[2] and not re.search(r"\w", re.sub(r"^```.*$", "", text, flags=re.M)):
+        if heading != HEADINGS[2] and not _has_section_content(text):
             return HandoffValidation("empty_section", heading)
         if heading == HEADINGS[9] and not _recall_matches(text, recall):
             return HandoffValidation("invalid_recall")
@@ -233,7 +264,10 @@ def _evidence(value: Any) -> str:
         return "未知"
     # Quote history so pasted headings and markers cannot create new sections.
     value = str(value).replace("<!--", "&lt;!--")
-    return "\n".join("> " + line for line in value.splitlines())
+    quoted = "\n".join("> " + line for line in value.splitlines())
+    if not _has_section_content(quoted):
+        return "具体含义未知，原始摘录如下：\n" + quoted
+    return quoted
 
 
 def render_deterministic_handoff(material: dict) -> str:

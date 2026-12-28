@@ -152,6 +152,8 @@ python3 -m codex_session_controls.cli benchmark
   subsections, nonempty content and the frozen recall settings and session ID.
   It saves a valid reply without blocking again in the same epoch. Recall
   commands and a fenced startup prompt are recommended, not mandatory.
+  Explicit recall switches, modes, scopes and old session IDs must agree with
+  the frozen settings. Keyword lists and quoted notes cannot supply them.
   `:cs handoff show` applies the same checks to the saved reply and falls
   back to the deterministic local version if the file is damaged.
 - If automatic handoff cannot finish, the hook explains why and suggests
