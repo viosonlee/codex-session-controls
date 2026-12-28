@@ -173,6 +173,57 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(self.stop(turn, preview), {})
                 self.assertEqual(execute_command('sid', 'handoff show', self.root), preview)
 
+    def test_saved_final_survives_absent_or_corrupt_database_material(self):
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('t', 'journal progress')
+        final = VALID_HANDOFF.replace('实现交接。', 'assistant-only summary')
+        self.assertEqual(self.stop('t', final), {})
+        path = handoff.handoff_path(self.root, 'sid')
+        original = path.read_bytes()
+        execute_command('sid', 'scope project', self.root)  # Recovery uses the saved settings.
+        for damaged in (None, [], {}, {'recall': None}):
+            with self.subTest(damaged=damaged):
+                with journal('sid', self.root) as memory:
+                    if damaged is None:
+                        memory.meta.pop('handoff_material', None)
+                    else:
+                        memory.meta['handoff_material'] = damaged
+                self.assertEqual(execute_command('sid', 'handoff show', self.root), final)
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_recovery_without_database_material_rejects_wrong_or_unsafe_archives(self):
+        execute_command('sid', 'handoff now', self.root)
+        self.stop('t', 'journal progress')
+        final = VALID_HANDOFF.replace('实现交接。', 'assistant-only summary')
+        self.assertEqual(self.stop('t', final), {})
+        path = handoff.handoff_path(self.root, 'sid')
+        original = path.read_text(encoding='utf-8')
+        with journal('sid', self.root) as memory:
+            material = memory.meta.pop('handoff_material')
+        encoded = handoff.encode_material(material)
+        self.assertIn(encoded, original)
+        changes = {
+            'legacy': {k: v for k, v in material.items() if k != 'redaction_version'},
+            'invalid_version': dict(material, redaction_version=True),
+            'session': dict(material, session_id='other'),
+            'snapshot': dict(material, snapshot_id=-1),
+            'recall': dict(material, recall=dict(material['recall'], old_session_id='other')),
+            'damaged': dict(material, recent_messages=[None]),
+            'unmasked': dict(material, rules=[{'text': 'MY_TOKEN=democanary'}]),
+        }
+        files = {name: original.replace(encoded, handoff.encode_material(updated))
+                 for name, updated in changes.items()}
+        files.update(malformed=original.replace(encoded, '{'), epoch=original.replace('epoch: 1', 'epoch: 2'),
+                     wrong_scope=original.replace('scope: session', 'scope: project'))
+        for case, content in files.items():
+            with self.subTest(case=case):
+                self.assertNotEqual(content, original)
+                path.write_text(content, encoding='utf-8')
+                recovered = execute_command('sid', 'handoff show', self.root)
+                self.assertIn('journal progress', recovered)
+                self.assertNotIn('assistant-only summary', recovered)
+                self.assertNotIn('democanary', recovered)
+
     def test_corrupt_saved_final_falls_back_to_frozen_material(self):
         execute_command('sid', 'handoff now', self.root)
         self.stop('t', 'recoverable progress')

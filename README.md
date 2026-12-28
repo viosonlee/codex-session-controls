@@ -154,8 +154,11 @@ python3 -m codex_session_controls.cli benchmark
   commands and a fenced startup prompt are recommended, not mandatory.
   Explicit recall switches, modes, scopes and old session IDs must agree with
   the frozen settings. Keyword lists and quoted notes cannot supply them.
-  `:cs handoff show` applies the same checks to the saved reply and falls
-  back to the deterministic local version if the file is damaged.
+  `:cs handoff show` checks the saved reply against the file's own masked
+  evidence and the journal's request identity. This preserves the final
+  reply even when the database loses its evidence. If the file is missing,
+  outdated, damaged or conflicts with intact frozen data, recovery uses the
+  frozen database copy, then the current period's local history.
 - If automatic handoff cannot finish, the hook explains why and suggests
   `:cs handoff show`. `:cs handoff status` shows the failure code and a safe
   description, not raw replies or filesystem exceptions. Starting a new

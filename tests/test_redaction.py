@@ -87,6 +87,8 @@ class HandoffRedactionTests(unittest.TestCase):
             clean = memory.frozen_handoff_material()
             self.assertEqual(clean['recall']['keywords'], [])
             self.assertNotIn('redaction_version', frozen)
+            frozen['redaction_version'] = True  # Not a trusted version number.
+            self.assertEqual(memory.frozen_handoff_material()['recall']['keywords'], [])
         preview = self.command('handoff show')
         self.assertNotIn('oldcanary', preview)
         self.assertEqual(self.stop(preview), {})

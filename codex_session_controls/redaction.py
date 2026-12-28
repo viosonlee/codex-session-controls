@@ -19,6 +19,12 @@ _SECRET_PATTERNS = (
 )
 
 
+def has_current_redaction(material: dict) -> bool:
+    # JSON true compares equal to 1 in Python but is not a version number.
+    version = material.get("redaction_version")
+    return type(version) is int and version == REDACTION_VERSION
+
+
 def redact(value: str) -> str:
     for pattern in _SECRET_PATTERNS:
         value = pattern.sub("[REDACTED]", value)

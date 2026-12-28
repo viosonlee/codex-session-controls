@@ -10,7 +10,7 @@ import re
 import tempfile
 from typing import Any
 
-from .redaction import REDACTION_VERSION, redact
+from .redaction import has_current_redaction, redact, redact_fields
 
 START_MARKER = "<!-- CS_SESSION_HANDOFF:v1 -->"
 END_MARKER = "<!-- /CS_SESSION_HANDOFF -->"
@@ -270,6 +270,36 @@ def _evidence(value: Any) -> str:
     return quoted
 
 
+def usable_handoff_material(material: dict | None) -> bool:
+    """Validate the shape of evidence from either the journal or the recovery file."""
+    if not isinstance(material, dict):
+        return False
+    for key in ('goal', 'latest_request', 'progress', 'decisions', 'constraints', 'pending'):
+        if key not in material:
+            return False
+        row = material[key]
+        if row is not None and (not isinstance(row, dict) or not isinstance(row.get('text'), str)):
+            return False
+    recall = material.get('recall')
+    if (not isinstance(recall, dict) or not isinstance(recall.get('enabled'), bool)
+            or recall.get('mode') not in ('auto', 'passive', 'deep')
+            or recall.get('scope') not in ('session', 'project', 'global')
+            or not isinstance(recall.get('old_session_id'), str) or not recall['old_session_id']):
+        return False
+    for key in ('keywords', 'commands'):
+        items = recall.get(key)
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            return False
+    for key, fields in (('recent_messages', ('role', 'text')), ('shared_notes', ('label', 'text')),
+                        ('rules', ('text',))):
+        rows = material.get(key)
+        if not isinstance(rows, list) or not all(
+                isinstance(row, dict) and all(isinstance(row.get(field), str) for field in fields)
+                for row in rows):
+            return False
+    return True
+
+
 def render_deterministic_handoff(material: dict) -> str:
     recall = material["recall"]
     recent = material["recent_messages"]
@@ -359,16 +389,40 @@ def read_handoff(root: Path, session_id: str, meta: dict) -> str | None:
         data = handoff_path(root, session_id).read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return None
-    header = dict(line.split(": ", 1) for line in data.partition("\n\n")[0].splitlines() if ": " in line)
-    if (header.get("session_id") != session_id
-            or header.get("snapshot_id") != str(meta["handoff_snapshot_id"])
-            or header.get("created_at") != meta["handoff_completed_at"]
-            or header.get("epoch") != str(meta["handoff_epoch"])):
+    # The file is a second copy of the frozen evidence, not just a final reply.
+    # Match its request identity against the journal even if the journal's
+    # material was lost. Never substitute today's recall settings.
+    header_text, delimiter, body = data.partition("\n\n## deterministic_material\n```json\n")
+    if not delimiter:
         return None
-    final = data.partition("\n## final_assistant_handoff\n")[2].strip()
-    material = meta.get("handoff_material")
-    if not isinstance(material, dict) or material.get("redaction_version") != REDACTION_VERSION:
+    header = dict(line.split(": ", 1) for line in header_text.splitlines() if ": " in line)
+    snapshot = meta.get("handoff_snapshot_id")
+    completed = meta.get("handoff_completed_at")
+    epoch = meta.get("handoff_epoch")
+    if (header.get("session_id") != session_id or snapshot is None or not completed or epoch is None
+            or header.get("snapshot_id") != str(snapshot)
+            or header.get("created_at") != completed or header.get("epoch") != str(epoch)):
         return None
-    recall = material.get("recall")
-    final = redact(final)
-    return final if is_handoff_output(final, recall) else None
+
+    encoded, delimiter, final = body.partition("\n```\n\n## final_assistant_handoff\n")
+    if not delimiter:
+        return None
+    try:
+        material = json.loads(encoded)
+        if (not usable_handoff_material(material)
+                or not has_current_redaction(material)
+                or material.get("session_id") != session_id
+                or material.get("snapshot_id") != snapshot
+                or material["recall"]["old_session_id"] != session_id
+                or redact_fields(material) != material):
+            return None
+    except (ValueError, RecursionError):
+        return None
+
+    # Conflicting intact copies are not evidence of a safe upgrade: the reply
+    # could still contain unlabelled keywords from a different or older copy.
+    frozen = meta.get("handoff_material")
+    if usable_handoff_material(frozen) and frozen != material:
+        return None
+    final = redact(final.strip())
+    return final if is_handoff_output(final, material["recall"]) else None

@@ -10,8 +10,8 @@ import re
 import sqlite3
 from typing import Iterator, NamedTuple
 
-from .handoff import marked
-from .redaction import REDACTION_VERSION, redact, redact_fields
+from .handoff import marked, usable_handoff_material
+from .redaction import REDACTION_VERSION, has_current_redaction, redact, redact_fields
 from .state import Compression, session_path, utc_now
 
 
@@ -430,7 +430,7 @@ class Memory:
     def frozen_handoff_material(self) -> dict | None:
         """Recheck evidence frozen by older versions before exporting it."""
         material = self.meta.get('handoff_material')
-        if not isinstance(material, dict) or not _usable_handoff(material):
+        if not usable_handoff_material(material):
             return None
         return _prepare_handoff(material)
 
@@ -460,40 +460,12 @@ def record(row: sqlite3.Row, query: str = "", label: str = "", *, for_handoff: b
             "text": excerpt(body, query)}
 
 
-def _usable_handoff(material: dict) -> bool:
-    """Both the final Stop and manual recovery need these frozen fields."""
-    for key in ('goal', 'latest_request', 'progress', 'decisions', 'constraints', 'pending'):
-        if key not in material:
-            return False
-        row = material[key]
-        if row is not None and (not isinstance(row, dict) or not isinstance(row.get('text'), str)):
-            return False
-    recall = material.get('recall')
-    if (not isinstance(recall, dict) or not isinstance(recall.get('enabled'), bool)
-            or recall.get('mode') not in ('auto', 'passive', 'deep')
-            or recall.get('scope') not in ('session', 'project', 'global')
-            or not isinstance(recall.get('old_session_id'), str) or not recall['old_session_id']):
-        return False
-    for key in ('keywords', 'commands'):
-        items = recall.get(key)
-        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
-            return False
-    for key, fields in (('recent_messages', ('role', 'text')), ('shared_notes', ('label', 'text')),
-                        ('rules', ('text',))):
-        rows = material.get(key)
-        if not isinstance(rows, list) or not all(
-                isinstance(row, dict) and all(isinstance(row.get(field), str) for field in fields)
-                for row in rows):
-            return False
-    return True
-
-
 def _prepare_handoff(material: dict) -> dict:
     clean = redact_fields(material)
     recall = clean.get('recall')
     # Once tokenized, a value has lost its key and cannot be masked reliably.
     # Only this version's keywords are trustworthy after trimming removed their source.
-    if clean.get('redaction_version') != REDACTION_VERSION or clean != material or 'keywords' not in recall:
+    if not has_current_redaction(clean) or clean != material or 'keywords' not in recall:
         text = ' '.join(row['text'] for row in clean['recent_messages'])
         recall['keywords'] = list(dict.fromkeys(terms(text)))[:20]
         clean['redaction_version'] = REDACTION_VERSION
