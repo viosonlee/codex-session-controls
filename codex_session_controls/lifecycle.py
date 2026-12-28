@@ -9,8 +9,8 @@ import re
 from .memory import Memory, journal, open_memory, record, shared_path
 from .state import SessionState, load_state, locked_file, save_state, session_path, utc_now
 from .transcript import sync, sync_usage
-from .handoff import (clear_handoff_error, handoff_error_message, render_handoff_prompt,
-                      save_handoff, validate_handoff_output)
+from .handoff import (clear_handoff_error, handoff_error_message, render_deterministic_handoff,
+                      render_handoff_prompt, save_handoff, validate_handoff_output)
 from .redaction import redact
 
 EVENTS = ('UserPromptSubmit', 'SessionStart', 'Stop', 'PreCompact')
@@ -84,6 +84,10 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
         result = validate_handoff_output(final, material['recall'])
         if result.error_code:
             return _manual_required(memory, result.error_code, result.section)
+        # A reply to a pre-upgrade prompt may repeat a keyword without its original label.
+        if (material != memory.meta['handoff_material']
+                and final.strip() != render_deterministic_handoff(material)):
+            return _manual_required(memory, 'stale_evidence')
         created = utc_now()
         try:
             path = save_handoff(root, state.session_id,

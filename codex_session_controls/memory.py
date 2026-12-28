@@ -11,7 +11,7 @@ import sqlite3
 from typing import Iterator, NamedTuple
 
 from .handoff import marked
-from .redaction import redact, redact_fields
+from .redaction import REDACTION_VERSION, redact, redact_fields
 from .state import Compression, session_path, utc_now
 
 
@@ -492,10 +492,11 @@ def _prepare_handoff(material: dict) -> dict:
     clean = redact_fields(material)
     recall = clean.get('recall')
     # Once tokenized, a value has lost its key and cannot be masked reliably.
-    # Keep already-safe frozen keywords even if the message window was trimmed.
-    if isinstance(recall, dict) and ('keywords' not in recall or clean != material):
-        text = ' '.join(row['text'] for row in clean.get('recent_messages', []))
+    # Only this version's keywords are trustworthy after trimming removed their source.
+    if clean.get('redaction_version') != REDACTION_VERSION or clean != material or 'keywords' not in recall:
+        text = ' '.join(row['text'] for row in clean['recent_messages'])
         recall['keywords'] = list(dict.fromkeys(terms(text)))[:20]
+        clean['redaction_version'] = REDACTION_VERSION
     return clean
 
 

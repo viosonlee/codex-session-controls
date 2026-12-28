@@ -10,7 +10,7 @@ import re
 import tempfile
 from typing import Any
 
-from .redaction import redact
+from .redaction import REDACTION_VERSION, redact
 
 START_MARKER = "<!-- CS_SESSION_HANDOFF:v1 -->"
 END_MARKER = "<!-- /CS_SESSION_HANDOFF -->"
@@ -35,6 +35,7 @@ class HandoffValidation:
 
 
 _ERROR_MESSAGES = {
+    "stale_evidence": "交接资料已重新脱敏，无法安全复用原回复",
     "missing_reply": "未收到最终交接回复",
     "invalid_markers": "交接首尾标记缺失、重复或位置错误",
     "invalid_title": "交接文档主标题应为 # Session Handoff",
@@ -332,6 +333,8 @@ def read_handoff(root: Path, session_id: str, meta: dict) -> str | None:
         return None
     final = data.partition("\n## final_assistant_handoff\n")[2].strip()
     material = meta.get("handoff_material")
-    recall = material.get("recall") if isinstance(material, dict) else None
+    if not isinstance(material, dict) or material.get("redaction_version") != REDACTION_VERSION:
+        return None
+    recall = material.get("recall")
     final = redact(final)
     return final if is_handoff_output(final, recall) else None

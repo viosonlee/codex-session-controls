@@ -142,6 +142,9 @@ python3 -m codex_session_controls.cli benchmark
 - Handoff evidence is masked before keyword extraction and export. This is
   best effort, not a secret scanner. Review the result before sharing. The
   original journal, rules and previously written files are not rewritten.
+  For older redaction versions, keywords are rebuilt from surviving masked
+  messages only. Use `:cs handoff show` for a fresh copy instead of reusing
+  an old reply that may contain keywords whose source was trimmed.
 - Handoff defaults to a 250,000-token threshold and a 100-turn threshold. It
   reserves 12,000 tokens and one turn for the final response. The first `Stop`
   near either limit returns a continuation instruction. The next `Stop`

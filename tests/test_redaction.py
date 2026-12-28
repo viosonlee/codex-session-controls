@@ -74,6 +74,50 @@ class HandoffRedactionTests(unittest.TestCase):
             memory.add('user', 'a' * 349 + ' ghp_' + 'x' * 20, 't')
         self.assertNotIn('ghp_', self.command('handoff show'))
 
+    def test_legacy_trimmed_keywords_are_rebuilt_only_from_surviving_evidence(self):
+        self.command('handoff now')
+        self.stop('safe progress')
+        with journal('sid', self.root) as memory:
+            frozen = memory.meta['handoff_material']
+            frozen.pop('redaction_version', None)
+            frozen['truncated'] = True
+            frozen['recall']['keywords'] = ['oldcanary']
+            self.assertEqual(memory.frozen_handoff_material()['recall']['keywords'], ['safe', 'progress'])
+            frozen['recent_messages'] = []
+            clean = memory.frozen_handoff_material()
+            self.assertEqual(clean['recall']['keywords'], [])
+            self.assertNotIn('redaction_version', frozen)
+        preview = self.command('handoff show')
+        self.assertNotIn('oldcanary', preview)
+        self.assertEqual(self.stop(preview), {})
+        self.assertNotIn('oldcanary', handoff.handoff_path(self.root, 'sid').read_text(encoding='utf-8'))
+
+    def test_legacy_delivered_final_cannot_replay_detached_keywords(self):
+        self.command('handoff now')
+        self.stop('work')
+        preview = self.command('handoff show')
+        self.assertEqual(self.stop(preview.replace('检索关键词', '检索关键词 oldcanary')), {})
+        with journal('sid', self.root) as memory:
+            frozen = memory.meta['handoff_material']
+            frozen.pop('redaction_version', None)
+            frozen.update(recent_messages=[], truncated=True)
+            frozen['recall']['keywords'] = ['oldcanary']
+        self.assertNotIn('oldcanary', self.command('handoff show'))
+
+    def test_upgrade_does_not_store_a_pending_reply_with_obsolete_keywords(self):
+        self.command('handoff now')
+        self.stop('work')
+        preview = self.command('handoff show')
+        with journal('sid', self.root) as memory:
+            frozen = memory.meta['handoff_material']
+            frozen.pop('redaction_version', None)
+            frozen.update(recent_messages=[], truncated=True)
+            frozen['recall']['keywords'] = ['oldcanary']
+        result = self.stop(preview.replace('检索关键词', '检索关键词 oldcanary'))
+        self.assertIn(':cs handoff show', result['systemMessage'])
+        self.assertNotIn('oldcanary', self.command('handoff show'))
+        self.assertFalse(handoff.handoff_path(self.root, 'sid').exists())
+
     def test_delivered_legacy_keywords_do_not_bypass_masking_via_saved_final(self):
         self.command('handoff now')
         self.stop('work')

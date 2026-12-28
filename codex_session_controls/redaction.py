@@ -5,6 +5,9 @@ import re
 from typing import Any
 
 
+# Bump when a change can invalidate already-derived keywords or saved replies.
+REDACTION_VERSION = 1
+
 _SECRET_PATTERNS = (
     re.compile(r"\b(?:sk|rk|pk|ghp|github_pat|xox[baprs]|AIza)[-_][A-Za-z0-9._-]{12,}\b", re.I),
     re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
