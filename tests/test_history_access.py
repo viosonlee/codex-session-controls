@@ -241,6 +241,38 @@ class AccessTests(unittest.TestCase):
             self.history('C', 'show A#1')
         self.assertEqual(self.history('B', 'sessions')['items'], ['B'])
 
+    def test_deep_lineage_rechecks_every_index_for_reads_and_new_grants(self):
+        self.chain()
+        self.history('D', 'grant C')
+        self.history('D', 'grant A --via C')
+        self.assertEqual(self.history('D', 'sessions')['items'], ['D', 'C', 'A'])
+        with self.assertRaisesRegex(ValueError, 'access denied'):
+            self.history('D', 'show B#1')
+        page = self.history('D', 'show A#3 --limit 4')
+        self.assertEqual(page['text'], 'Exit')
+        parent = self.root / 'sessions' / 'B.sqlite3'
+        backup = parent.with_suffix('.bak')
+        for case in ('missing', 'replaced'):
+            parent.rename(backup)
+            if case == 'replaced':
+                parent.write_bytes(backup.read_bytes())  # same generation UID, different inode
+            with self.subTest(case=case, action='read'):
+                self.assertEqual(self.history('D', 'sessions')['items'], ['D', 'C'])
+                self.assertEqual(self.history('D', 'search issue_A')['items'], [])
+                with self.assertRaisesRegex(ValueError, 'access denied'):
+                    self.history('D', f"show A#3 --cursor {page['next_cursor']}")
+            with self.subTest(case=case, action='grant'):
+                self.history('D', 'revoke A')
+                with self.assertRaisesRegex(ValueError, 'access denied'):
+                    self.history('D', 'grant A --via C')
+            backup.replace(parent)
+            self.history('D', 'grant A --via C')
+        self.assertEqual(self.history('D', 'show A#1')['text'], 'goal_A commonterm')
+        with closing(sqlite3.connect(parent)) as db, db:
+            db.execute("UPDATE history_sources SET source_uid='new-generation'")
+        with self.assertRaisesRegex(ValueError, 'access denied'):
+            self.history('D', 'show A#1')
+
     def test_hook_cli_catalog_and_remote_indexes_are_read_only_during_queries(self):
         self.chain()
         paths = [self.catalog, *(self.root / 'sessions').glob('*.sqlite3')]

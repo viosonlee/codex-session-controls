@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, closing, contextmanager
+from functools import cache, partial
 import json
 from pathlib import Path
 import sqlite3
@@ -58,6 +59,25 @@ def _source(stack: ExitStack, root: Path, sid: str, project: str | None):
     return db, f'{info.st_dev}:{info.st_ino}:{uid}'
 
 
+def _verify_lineage(catalog, lookup, reader, source, via, identity):
+    """Each hop needs a direct parent and that parent's grant for this exact source."""
+    seen = {reader, source}
+    while via is not None:
+        if not isinstance(via, str) or via in seen:
+            raise ValueError(DENIED)
+        seen.add(via)
+        link = catalog.execute("""
+            SELECT parent.identity, ancestor.via FROM grants parent
+            JOIN grants ancestor ON ancestor.reader=parent.source
+            WHERE parent.reader=? AND parent.source=? AND parent.via IS NULL
+              AND parent.scope='lineage' AND ancestor.scope='lineage'
+              AND ancestor.source=? AND ancestor.identity=?""",
+            (reader, via, source, identity)).fetchone()
+        if not link or lookup(via, None)[1] != link['identity']:
+            raise ValueError(DENIED)
+        reader, via = via, link['via']
+
+
 def _add(db, root, cwd, reader, source, via, scope):
     if db.execute("""WITH RECURSIVE ancestors(id) AS (
             SELECT ? UNION SELECT source FROM grants JOIN ancestors ON reader=ancestors.id)
@@ -65,17 +85,12 @@ def _add(db, root, cwd, reader, source, via, scope):
         raise ValueError('history cycle rejected')
     project = _project(root, cwd) if scope == 'project' else None
     with ExitStack() as stack:
-        if via:
-            # Only a direct lineage parent can pass on an explicitly named source.
-            parent = db.execute("""SELECT identity FROM grants WHERE reader=? AND source=?
-                                   AND scope='lineage' AND via IS NULL""", (reader, via)).fetchone()
-            ancestor = db.execute("""SELECT identity FROM grants WHERE reader=? AND source=?
-                                     AND scope='lineage'""", (via, source)).fetchone()
-            if not parent or not ancestor or _source(stack, root, via, None)[1] != parent['identity']:
-                raise ValueError(DENIED)
-        _, identity = _source(stack, root, source, project)
-        if via and identity != ancestor['identity']:
-            raise ValueError(DENIED)
+        lookup = partial(_source, stack, root)
+        try:
+            _, identity = lookup(source, project)
+            _verify_lineage(db, lookup, reader, source, via, identity)
+        except (OSError, sqlite3.Error) as exc:
+            raise ValueError(DENIED) from exc
         previous = db.execute('SELECT * FROM grants WHERE reader=? AND source=?', (reader, source)).fetchone()
         if previous:
             if (previous['via'], previous['scope'], previous['project'], previous['identity']) != (
@@ -141,20 +156,21 @@ def access(reader: str, root: Path, cwd: Path, only: str | None = None):
         except (OSError, sqlite3.Error):
             # A missing or damaged catalog must not disable local rules or recall.
             rows = []
-        needed = {only} | {r['via'] for r in rows if r['source'] == only}
+        # Dependencies share this query's snapshots but never become implicit grants.
+        lookup = cache(partial(_source, stack, root))
         for row in rows:
             sid, via, scope = row['source'], row['via'], row['scope']
-            if only and sid not in needed:
+            if only and sid != only:
                 continue
-            # Direct parents always precede their dependent grants.
-            if via and (via not in grants or grants[via].scope != 'lineage'):
+            if via is not None and scope != 'lineage':
                 continue
             if scope not in ('lineage', 'project', 'global') or not isinstance(sid, str):
                 continue
             try:
                 if scope == 'project' and _project(root, cwd) != row['project']:
                     continue
-                db, identity = _source(stack, root, sid, row['project'])
+                _verify_lineage(catalog, lookup, reader, sid, via, row['identity'])
+                db, identity = lookup(sid, row['project'])
             except (OSError, ValueError, sqlite3.Error):
                 continue
             if identity == row['identity']:
