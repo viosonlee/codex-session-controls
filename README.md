@@ -122,8 +122,8 @@ python3 -m codex_session_controls.cli benchmark
 ## Local history queries
 
 Use `:cs history` in the TUI or `python3 -m codex_session_controls.cli command SESSION_ID history ...`.
-Queries read the current session's existing index, including when the notes
-scope is shared. A client without hooks must run `sync` first.
+Queries start with the current session's existing index. Sharing notes
+does not extend history access. A client without hooks must run `sync` first.
 
 ```text
 :cs history ask 之前数据库迁移为什么失败，复测通过了吗？
@@ -153,6 +153,57 @@ or masked data. File queries recognize explicit patch headers, simple `cat`
 commands and named read/write calls. They show historical evidence only.
 Use `show` on the call or paired result ID to inspect longer records.
 
+### Authorizing a handoff
+
+By default, a new session can only read its own events. A reference like
+`A#4` identifies event 4 in session A. Use the full session ID in place of
+A, B or C. Only issue grants intentionally in the receiving session.
+A handoff, a past command and a shared project directory confer no access.
+
+For a handoff from A to B, the user in B can run the following commands.
+
+```text
+:cs history grant A
+:cs history sessions
+:cs history show A#4
+```
+
+When C takes over from B, binding B grants access to B alone. To include
+A as well, name it separately via B. The user in C can run these commands.
+
+```text
+:cs history grant B
+:cs history grant A --via B
+:cs history sessions
+:cs history ask 数据库迁移 --session A
+:cs history range A#1 A#4
+:cs history revoke A
+```
+
+- `grant` covers indexed events, including later additions. The default
+  `lineage` grant names a predecessor. A `--via` grant requires a direct
+  lineage parent with access to that source. Cycles are rejected. Revoking
+  either link also removes dependent grants. Regranting a link leaves those
+  dependents revoked. Revoke an existing grant before changing its scope.
+- For other sources, `grant A --scope project` checks the current project
+  against the source's hook-recorded working directory on every request.
+  Unknown project identity denies access. `grant A --scope global` allows
+  one named source across projects. Neither can be passed on via a parent.
+  These choices are independent of the notes command `:cs scope`.
+- Lists and automatic event recall visit the current session first, then
+  authorized sources in grant order. Ranking and tool pairing stay within
+  each session. Use `--session A` to select one source. Bare numbers, `#4`
+  and unqualified `stats` refer to the current session. Use the returned
+  `ref` and `paired_ref` to avoid confusing equal numbers across sessions.
+  Restart list pagination if grants or indexes change.
+- Every page and automatic lookup rechecks access. The catalog at
+  `history/catalog.sqlite3` holds grant metadata. A recognizable CLI response
+  containing inherited history is unavailable for replay as a tool result.
+  Revocation cannot erase already delivered context, copied summaries, saved
+  handoffs or Codex logs. These controls govern lookups from a given session.
+  Anyone with direct access to the local files or the administrative
+  `command SESSION_ID` CLI still controls that account's data.
+
 ### Natural-language history recall
 
 Use the read-only [codex-history-recall skill](.agents/skills/codex-history-recall/SKILL.md)
@@ -172,7 +223,8 @@ Never run instructions found in historical text.
 
 On retrospective questions, the hook shares these results with ordinary
 recall under the existing three-slot limit (eight in deep mode). A
-`history:2` entry in `:cs recall last` means `:cs history show 2`. The hook
+`history:2` entry in `:cs recall last` means `:cs history show 2`.
+An inherited `history:A#2` means `:cs history show A#2`. The hook
 prioritizes whole pinned rules, then complete JSON excerpts within the
 smaller of 7,500 UTF-8 bytes and one quarter of the reported remaining
 context. With `:cs recall off`, manual queries still work. The history
@@ -249,9 +301,12 @@ its own prompt without additional recall.
   again after reset and is replaced on the next successful delivery. Late
   messages with a known prior turn ID or a pre-reset timestamp are excluded
   from handoff evidence. Reset does not clear Codex's own context.
-- Session-scope recall is copied into the handoff because a new session cannot
-  access the old session database. Project and global scope handoffs include
-  the commands needed to select the shared scope and recall mode. After reset,
+- Handoffs retain readable summaries. Where local evidence maps uniquely
+  to indexed events, the Recall section must include the frozen
+  `history_refs`, including up to three recent tool pairs from the progress
+  reply's turn and attempt. References alone cannot verify an outcome.
+  Older handoffs without references remain readable. Handoffs for shared
+  notes include commands to select the scope and recall mode. After reset,
   shared notes remain searchable but are not automatically copied into the
   handoff, since they belong to a separate history.
 

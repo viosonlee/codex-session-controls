@@ -165,7 +165,7 @@ def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Pa
         r'当时|后来|第一次|复测(结果|通过|了吗)|为什么.{0,12}(失败|报错)|怎么.{0,12}(修复|解决)的|'
         r'\b(?:why did|how did|what was|did .* pass)\b', query, re.I)
     if retrospective and os.environ.get('CODEX_SESSION_CONTROLS_HISTORY') != '0':
-        results, indexed_messages = history_query.recall(memory.db, state.session_id, query, limit, turn)
+        results, indexed_messages = history_query.recall(memory.db, state.session_id, query, limit, turn, root, cwd)
         if len(results) == limit:
             return results
     if state.scope != 'session':
@@ -206,6 +206,8 @@ def _context(state: SessionState, memory: Memory, items: list[dict], previous: d
     delivered = []
     for item in items:
         ref = f"{item.get('scope', 'session')}:{item['id']}"
+        if item.get('scope') == 'history' and item['session_id'] != state.session_id:
+            ref = f"history:{item['ref']}"
         if ref in previous.get('items', []):
             continue
         line = json.dumps(item, ensure_ascii=False)

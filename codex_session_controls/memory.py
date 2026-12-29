@@ -11,6 +11,7 @@ import sqlite3
 from typing import Iterator, NamedTuple
 
 from .handoff import marked, matches_handoff_request
+from .history import handoff_references
 from .redaction import REDACTION_VERSION, has_current_redaction, redact, redact_fields
 from .state import Compression, session_path, utc_now
 
@@ -296,6 +297,11 @@ class Memory:
         """Fence off synced history without changing the journal or ordinary snapshots."""
         self.meta['handoff_material_baseline_id'] = self.db.execute(
             'SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
+        # Tool-only records can lack both a journal row and a task_started marker.
+        self.meta['handoff_event_baseline_id'] = 0
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='history_events'").fetchone():
+            self.meta['handoff_event_baseline_id'] = self.db.execute(
+                'SELECT coalesce(max(id), 0) FROM history_events').fetchone()[0]
         # A retry can have a new message ID. Some turns have only a completion
         # event at reset time, so a lookup in pre-reset messages alone isn't enough.
         self.db.execute('''CREATE TABLE IF NOT EXISTS handoff_prior_turns (
@@ -431,6 +437,8 @@ class Memory:
         }
         if baseline is not None:
             material['reset_after_message_id'] = baseline
+        after = self.meta.get('handoff_event_baseline_id') if baseline is not None else 0
+        handoff_references(self.db, material, after)
         return _bound_material(_prepare_handoff(material))
 
     def frozen_handoff_material(self, session_id: str) -> dict | None:

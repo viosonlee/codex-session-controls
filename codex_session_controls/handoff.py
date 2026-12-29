@@ -94,6 +94,11 @@ def _recall_matches(text: str, recall: dict | None) -> bool:
         return False
     if any(item not in (previous, previous + ".") for item in ids):
         return False
+    refs = recall.get('history_refs', [])
+    if refs:
+        cited = set(re.findall(r'(?<![\w.-])[\w.-]+#[0-9]+(?![\w-])', details))
+        if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs) or set(refs) != cited:
+            return False
     scope = recall.get("scope")
     scopes = values(r"scope", "session|project|global")
     if not isinstance(scope, str) or {item.lower() for item in scopes} != {scope}:
@@ -164,7 +169,8 @@ _PROMPT = f"""当前会话需要交接。本次只输出可复制的最终 SESSI
 严格按以下顺序保留每个标题、子标题和首尾标记。填写每节正文，不要在标记外输出文字。
 保留用户明确要求、关键决定和固定规则。逐项说明改过的文件、实际执行的测试与结果、当前错误、阻塞和未验证内容。
 下一步写可直接执行的具体动作。缺失信息写“未知”或“未验证”。禁止编造、猜测或复制密钥、凭证及访问令牌。
-Recall 节写明开关、模式、scope、旧 session ID、关键词和逐行可复制的命令。旧会话历史不可直接访问，写出关键事实本身，project/global 只共享显式备注。
+Recall 节写明开关、模式、scope、旧 session ID、关键词和逐行可复制的命令。如有 history_refs，在该节逐项原样列出，并在相关事实旁标注来源。不要用记忆编号代替事件编号。
+写出关键事实本身。新会话需用户逐项授权才能查阅历史，引用和共享备注不授予权限，无法核实的结果标为未验证。
 新会话启动提示词放入 text 代码块，要求先确认目标、进度、风险和下一步，再继续未完成动作，避免重复工作。
 
 {START_MARKER}
@@ -258,7 +264,9 @@ def render_handoff_prompt(material: dict) -> str | None:
 
 
 def _evidence(value: Any) -> str:
+    ref = None
     if isinstance(value, dict):
+        ref = value.get('history_ref')
         value = value.get("text")
     if not value:
         return "未知"
@@ -267,14 +275,15 @@ def _evidence(value: Any) -> str:
     quoted = "\n".join("> " + line for line in value.splitlines())
     if not _has_section_content(quoted):
         return "具体含义未知，原始摘录如下：\n" + quoted
-    return quoted
+    return f"{quoted}\n\n来源 `{ref}`" if ref else quoted
 
 
 def usable_handoff_material(material: dict | None) -> bool:
     """Validate the shape of evidence from either the journal or the recovery file."""
     if not isinstance(material, dict):
         return False
-    for key in ('goal', 'latest_request', 'progress', 'decisions', 'constraints', 'pending'):
+    fields = ('goal', 'latest_request', 'progress', 'decisions', 'constraints', 'pending')
+    for key in fields:
         if key not in material:
             return False
         row = material[key]
@@ -286,6 +295,15 @@ def usable_handoff_material(material: dict | None) -> bool:
             or recall.get('scope') not in ('session', 'project', 'global')
             or not isinstance(recall.get('old_session_id'), str) or not recall['old_session_id']):
         return False
+    refs = recall.get('history_refs', [])
+    if not isinstance(refs, list) or not all(
+            isinstance(ref, str) and re.fullmatch(re.escape(recall['old_session_id']) + r'#[1-9][0-9]*', ref)
+            for ref in refs):
+        return False
+    for key in fields:
+        row = material[key]
+        if row and 'history_ref' in row and row['history_ref'] not in refs:
+            return False
     for key in ('keywords', 'commands'):
         items = recall.get(key)
         if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
@@ -310,12 +328,16 @@ def render_deterministic_handoff(material: dict) -> str:
     ])
     constraints = "\n".join([_evidence(material["constraints"]),
                              *(_evidence(rule) for rule in material["rules"])])
+    refs = recall.get("history_refs", [])
+    citations = ["- 历史来源 " + " ".join(f"`{ref}`" for ref in refs),
+                 f"获授权后可用 `:cs history show {refs[0]}` 逐条核对。原文不可用时，摘录仅供参考。"] if refs else []
     details = "\n".join([
         f"- recall {'开启' if recall['enabled'] else '关闭 (off)'}，模式 {recall['mode']}",
         f"- scope {recall['scope']}",
         f"- 旧 session ID {recall['old_session_id']}",
         "- 检索关键词 " + (", ".join(recall["keywords"]) or "未知"),
-        "新会话无法直接读取旧会话历史。project 和 global 只共享显式保存的备注。",
+        *citations,
+        "新会话须由用户逐项授权才能访问旧会话历史。引用和共享备注不授予访问权限。",
         *(_evidence(f"{n['label']} · {n['text']}") for n in material["shared_notes"]),
         "在新会话中逐条输入以下命令。", "```text", *recall["commands"], "```",
     ])

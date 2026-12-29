@@ -1,6 +1,6 @@
 # Codex Session Controls 历史原文召回与跨会话交接实施指南
 
-> 前三阶段已实现单会话 JSONL 事件采集、本会话查询和自然语言召回。历史继承、归档和 MCP 工具仍为拟议功能。当前可用命令见 [README](../README.md)。
+> 前四阶段已实现 JSONL 事件采集、本会话查询、自然语言召回和逐项授权的跨会话继承。归档和 MCP 工具仍为拟议功能。当前可用命令见 [README](../README.md)。
 
 ## 1. 目标与边界
 
@@ -53,7 +53,7 @@ Codex 日志及已有 Hook 事件
 | 相对数据根目录的路径 | 用途 |
 |---|---|
 | `sessions/<id>.sqlite3` | 沿用现有会话库，增设事件、工具关联、文件引用与检索表，便于将索引和游标一起提交 |
-| `history/catalog.sqlite3` | 跨会话阶段再增加。保存项目归属、会话别名、继承关系与授权状态，不集中存放对话正文 |
+| `history/catalog.sqlite3` | 保存完整会话 ID、来源索引身份、授权范围、项目标识及继承关系，不存放对话正文 |
 | `history/archives/` | 可选归档，默认关闭。仅保存允许保留的数据，记录来源、完整性和保留策略 |
 | `handoffs/` | 沿用现有交接稿和历史版本目录 |
 
@@ -106,7 +106,7 @@ Codex 日志及已有 Hook 事件
 
 历史访问范围与已有 `:cs scope` 的共享备注范围独立。默认仅限当前会话。不要从项目目录、交接稿文字或历史引用推断用户授权。
 
-| 拟议范围 | 允许读取的历史 |
+| 历史范围 | 允许读取的历史 |
 |---|---|
 | `session` | 当前会话 |
 | `lineage` | 当前会话及用户明确允许继承的祖先会话 |
@@ -155,7 +155,7 @@ python3 -B -m unittest discover -s tests -v
 
 ### 第二阶段的实现和验证
 
-[history_query.py](../codex_session_controls/history_query.py) 通过只读 SQLite 连接访问当前会话的索引。CLI 和 Hook 共用 `history` 子命令，详见 [README](../README.md#local-history-queries)。查询不主动同步，也不扩展共享备注范围。只接受当前会话数字编号。
+[history_query.py](../codex_session_controls/history_query.py) 通过只读 SQLite 连接访问当前会话的索引。CLI 和 Hook 共用 `history` 子命令，详见 [README](../README.md#local-history-queries)。查询不主动同步，也不扩展共享备注范围。第二阶段只接受当前会话数字编号，第四阶段增加完整会话引用。
 
 - 每次查询核对当前来源文件、首个会话头、索引区间和整行摘要。文件变化或缺失时返回来源状态，不用磁盘上的项目文件补全原文。旧版无会话头的日志只能核对会话库、文件身份和对应行。
 - 脱敏在分页和预览之前进行。搜索在内存中为已验证的脱敏文本创建临时 FTS5 索引，缺少 FTS5 时回退扫描。每次搜索仍需读取候选记录，大会话的性能优化留待基准测试。
@@ -175,4 +175,28 @@ python3 -B -m unittest discover -s tests -v
 
 复现测试时将 `HOME`、`CODEX_HOME` 和 `CODEX_SESSION_CONTROLS_HOME` 指向临时目录。用 `python3 -B -m unittest discover -s tests -p 'test_history*.py' -v` 运行历史测试，去掉 `-p` 及其参数运行完整回归。
 
-下一阶段从跨会话授权、撤销和隔离的合成测试开始。当前没有历史继承，共享备注范围不会扩展事件访问权限。
+### 第四阶段的实现和验证
+
+[history_access.py](../codex_session_controls/history_access.py) 按读取会话和来源会话的完整 ID 保存授权。默认没有跨会话权限，查询和共享备注都不会创建授权。A、B、C 是下表的示例会话 ID。
+
+| 用户所在会话 | 用户主动执行的命令 | 生效范围 |
+|---|---|---|
+| B | `:cs history grant A` | B 可以查询 A 已索引的事件及后续追加 |
+| C | `:cs history grant B` | C 可以查询 B，尚不能访问 A |
+| C | `:cs history grant A --via B` | C 可以经 B 访问 A |
+| C | `:cs history sessions` | 列出 C、B、A 和对应的授权关系，不列出并行会话 D |
+| B | `:cs history revoke A` | B 和经 B 获权的 C 都失去对 A 的访问权，重新授权 B 不恢复 C 的权限 |
+
+- 直接绑定默认为 `lineage`。另可用 `grant A --scope project` 或 `grant A --scope global` 分别授权一项同项目或跨项目来源，均不可经由父会话传递。项目授权逐次核验当前目录与来源 Hook 记录的目录所对应的项目。查不到项目归属时拒绝访问。已有 `:cs scope` 仍只管理备注。
+- 写入使用 SQLite 事务拒绝循环，以两条复合外键级联撤销依赖关系。查询、翻页、自动摘录和 `recall last` 都重新检查授权。来源库以只读事务核验会话与索引身份，新建索引增加首代随机标识，旧表沿用文件身份。授权目录损坏时仍可查本会话。
+- 列表按当前会话、授权先后顺序合并，各来源独立排序和配对。可用 `--session A` 选择一个来源。裸编号和默认统计仍指当前会话。按 `ref`、`paired_ref` 展开，例如 `history show A#4`、`history range A#1 A#4`。每页独立校验。索引或授权有变化时从头分页。
+- 交接稿沿用 11 节格式。在有唯一事件对应的本会话要点旁附上来源，并在 Recall 节列出冻结的 `history_refs`，包括进度回复同一轮、同一尝试内最近至多三对工具编号。引用不证明执行成功。没有原文时保留摘要，旧交接稿无需补写引用。插件不把共享备注或自动注入的其他会话摘录当成本会话事件。
+- 跨会话查询结果有 `inherited` 标记。日志中可识别的此类 CLI 工具回显不能作为本地结果重新展开。撤销不清除已经收到的上下文、手工复制内容、已导出文件和 Codex 日志。授权约束指定会话的检索范围，无法限制本机账户直接打开数据库或指定其他 CLI 身份。
+
+[第四阶段测试](../tests/test_history_access.py) 全部使用隔离目录和合成日志。首批用例复现了缺少授权命令、跨会话编号无法解析和交接稿缺少引用。后续测试还发现跨会话 CLI 回显可被重新展开、中间索引丢失后仍能访问祖先、无任务起始标记的旧工具可能越过交接重置边界。现已修复。重置时单独记录事件边界，不删除历史，也不改变轮数统计。
+
+- `python3 -B -m unittest discover -s tests -p 'test_history_access.py'` 通过 19 项。使用 `test_history*.py` 通过 63 项历史测试。
+- `python3 -B -m unittest discover -s tests` 通过 157 项。用 `git checkout-index` 单独导出本阶段暂存版本，完整回归通过 136 项，另有 21 项属于原工作区测试。
+- 工作区和独立导出版本都用分开的 CLI 与 Hook 进程核验了默认拒绝、逐项授权、跨会话原文读取和级联撤销。6 页 Unicode 文本逐字还原。交接提示占 2,802 字节，自动摘录占 1,241 字节。查询前后 5 个数据库内容一致，SQLite 完整性和外键检查均通过。另做 3 轮并发反向授权，每轮都只允许一个方向成功。
+
+下一阶段从可选本地归档的默认关闭、完整性验证和遗忘后重建测试开始。

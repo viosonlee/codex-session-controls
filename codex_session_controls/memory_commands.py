@@ -71,7 +71,13 @@ def run(state: SessionState, tokens: list[str], root: Path, cwd: Path) -> str:
             memory.meta['restore'] = key
             return f'snapshot #{key} queued for the next prompt'
         if action == 'recall' and args == ['last']:
-            return ', '.join(memory.meta.get('last_recall', [])) or 'no recall'
+            refs = memory.meta.get('last_recall', [])
+            if any('#' in ref for ref in refs):
+                from .history_access import access
+                with access(state.session_id, root, cwd) as grants:
+                    refs = [ref for ref in refs if '#' not in ref or
+                            ref.removeprefix('history:').partition('#')[0] in grants]
+            return ', '.join(refs) or 'no recall'
         if action == 'doctor':
             active = registered()
             missing = ', '.join(name for name in EVENTS if name not in active) or 'none'

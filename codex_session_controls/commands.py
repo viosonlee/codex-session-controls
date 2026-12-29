@@ -323,6 +323,8 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs recall on|off|auto|passive|deep|last|stats",
             ":cs handoff status|on|off|now|show|reset",
             ":cs history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
+            ":cs history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE",
+            ":cs history show SESSION#ID | search TEXT --session SESSION",
             ":cs memory list | search TEXT | show ID | set KEY TEXT | forget ID",
             ":cs scope session|project|global — select the notes store",
             ":cs snapshot [list] | restore ID | doctor | benchmark",
@@ -335,7 +337,11 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
         ])
     if action == 'history':
         from .history_query import run
-        return run(session_id, tokens[1:], root or session_controls_home())
+        from .history_access import change
+        history_root = root or session_controls_home()
+        if len(tokens) > 1 and tokens[1] in ('grant', 'revoke'):
+            return change(session_id, tokens[1:], history_root, cwd or Path.cwd())
+        return run(session_id, tokens[1:], history_root, cwd or Path.cwd())
     if action == 'benchmark':
         from .benchmark import benchmark
         return benchmark()

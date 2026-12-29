@@ -37,7 +37,8 @@ def _schema(db: sqlite3.Connection) -> None:
     # executescript would commit the journal's transaction before advancing its cursor.
     db.execute("""CREATE TABLE IF NOT EXISTS history_sources (
         generation INTEGER PRIMARY KEY, session_id TEXT NOT NULL, file TEXT NOT NULL,
-        path TEXT NOT NULL, start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL)""")
+        path TEXT NOT NULL, start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL,
+        source_uid TEXT NOT NULL DEFAULT (hex(randomblob(16))))""")
     db.execute("""CREATE TABLE IF NOT EXISTS history_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         generation INTEGER NOT NULL REFERENCES history_sources(generation), attempt INTEGER NOT NULL,
@@ -138,3 +139,38 @@ class History:
             (self.generation, self.attempt, record.offset, record.end_offset, record.line_sha256, field,
              'truncated' if truncated else 'unknown', kind, _identifier(entry.get('timestamp')),
              turn_id, source_id, _identifier(call_id), _identifier(tool_name), message_id, text_hash))
+
+
+def handoff_references(db: sqlite3.Connection, material: dict, after: int | None) -> None:
+    """Attach local event numbers to selected journal evidence, never to shared notes."""
+    session = material['session_id']
+    # Older resets have a message boundary only. Omit unverifiable tool references.
+    if not session or not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_events'").fetchone():
+        return
+    refs = []
+    for key in ('goal', 'latest_request', 'progress', 'decisions', 'constraints', 'pending'):
+        evidence = material[key]
+        if not evidence:
+            continue
+        rows = db.execute("""SELECT e.id, e.generation, e.attempt, e.turn_id FROM history_events e
+            JOIN history_sources s USING(generation)
+            WHERE s.session_id=? AND e.message_id=? AND e.kind=? LIMIT 2""",
+                          (session, evidence['id'], evidence['role'])).fetchall()
+        if len(rows) != 1:
+            continue  # Hook-only message or multiple occurrences sharing a journal row.
+        event = rows[0]
+        evidence['history_ref'] = f"{session}#{event['id']}"
+        refs.append(evidence['history_ref'])
+        if key == 'progress' and event['turn_id'] and after is not None:
+            # Supply navigation to recent paired tools from this reply's attempt.
+            # Their outcome cannot be inferred from the existence of a pair.
+            pairs = db.execute("""SELECT p.call_event_id, p.result_event_id
+                FROM history_tool_pairs p JOIN history_events e ON e.id=p.call_event_id
+                WHERE e.generation=? AND e.attempt=? AND e.turn_id=?
+                  AND e.id>? AND e.id<? AND p.result_event_id>? AND p.result_event_id<?
+                ORDER BY e.id DESC LIMIT 3""",
+                               (event['generation'], event['attempt'], event['turn_id'],
+                                after, event['id'], after, event['id'])).fetchall()
+            refs.extend(f'{session}#{number}' for pair in reversed(pairs) for number in pair)
+    if refs:
+        material['recall']['history_refs'] = list(dict.fromkeys(refs))

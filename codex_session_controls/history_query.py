@@ -1,4 +1,4 @@
-"""Read-only, session-local history queries. Never execute or open paths in event text."""
+"""Read-only queries over explicitly authorized session indexes. Never execute or open paths in event text."""
 from __future__ import annotations
 
 from contextlib import ExitStack, closing
@@ -11,6 +11,7 @@ import shlex
 import sqlite3
 import stat
 
+from .history_access import DENIED, access, readonly
 from .memory import excerpt, terms
 from .redaction import redact
 from .state import session_path
@@ -24,29 +25,46 @@ _PATCH = re.compile(r'^\*\*\* (Add|Update|Delete) File: (.+)$', re.M)
 
 def _number(token: str, minimum: int = 1) -> int:
     if not token.isdecimal() or len(token) > 19 or not minimum <= int(token) < 2**63:
-        raise ValueError('expected a local numeric history ID or page bound')
+        raise ValueError('expected a numeric history ID or page bound')
     return int(token)
 
 
-def _options(args: list[str]) -> tuple[str, list[str], int, int]:
+def _options(args: list[str]) -> tuple[str, list[str], int, int, str | None]:
     if not args:
         raise ValueError(_USAGE)
     action, rest = args[0], args[1:]
     cursor, limit = 0, 4000 if action == 'show' else 10
-    while len(rest) >= 2 and rest[-2] in ('--cursor', '--limit'):
+    selected = None
+    while len(rest) >= 2 and rest[-2] in ('--cursor', '--limit', '--session'):
         option, value = rest[-2:]
         rest = rest[:-2]
-        if option == '--cursor':
+        if option == '--session':
+            if selected is not None or not value or action == 'sessions':
+                raise ValueError(_USAGE)
+            selected = value
+        elif option == '--cursor':
             cursor = _number(value, 0)
         else:
             limit = min(_number(value), 8000 if action == 'show' else 25)
+    if '--session' in rest:
+        raise ValueError(_USAGE)
     counts = {'show': 1, 'range': 2, 'tools': 0, 'errors': 0, 'files': 0, 'file': 1, 'stats': 0, 'sessions': 0}
     if action in ('ask', 'search'):
         if not ' '.join(rest).strip():
             raise ValueError(_USAGE)
     elif counts.get(action) != len(rest):
         raise ValueError(_USAGE)
-    return action, rest, cursor, limit
+    if action in ('show', 'range'):
+        refs = [value.rpartition('#') for value in rest]
+        owners = {owner for owner, _, _ in refs}
+        if len(owners) != 1:
+            raise ValueError('history range must stay in one session')
+        owner = owners.pop()
+        if owner and selected is not None and owner != selected:
+            raise ValueError('conflicting history sessions')
+        selected = owner or selected
+        rest = [value for _, _, value in refs]
+    return action, rest, cursor, limit, selected
 
 
 def _text(payload: dict, field: str) -> str:
@@ -122,6 +140,11 @@ class Sources:
             if not raw.endswith(b'\n') or sha256(raw).hexdigest() != row['line_sha256']:
                 return item
             body = _text(json.loads(raw)['payload'], row['field'])
+            # A CLI response can itself be recorded as a local tool result.
+            # Never let that copy outlive the source grant or serve stale text.
+            if item['kind'] == 'tool_result' and _INHERITED.search(body):
+                item['source'] = 'unavailable'
+                return item
             safe = redact(body)
             item.update(source='rollout', redacted=body != safe, text=safe)
         except (OSError, KeyError, TypeError, ValueError, RecursionError):
@@ -208,6 +231,7 @@ def _preview(item: dict, query: str = '') -> dict:
 _LOOKUP = re.compile(
     r'(?:codex-session-controls|codex_session_controls\.cli)\s+(?:current|command\s+\S+)\s+history\b'
     r'|[:/!]cs\s+history\b', re.I)
+_INHERITED = re.compile(r'\{\s*"untrusted"\s*:\s*true\s*,\s*"inherited"\s*:\s*true')
 _RESPONSE = re.compile(r'\{\s*"untrusted"\s*:\s*true\s*,\s*"(?:items|id|events)"')
 
 
@@ -337,8 +361,6 @@ def _evidence(items, events, turns, query):
 
 
 def _query(db, sources, action, args, cursor, limit, *, current_turn=None, indexed_messages=None):
-    if action == 'sessions':
-        return {'items': [sources.session]}
     if action == 'show':
         key = _number(args[0])
     if action == 'range':
@@ -374,12 +396,15 @@ def _query(db, sources, action, args, cursor, limit, *, current_turn=None, index
                     indexed_messages.add(row['message_id'])
                 turns[row['id']] = (row['generation'], row['attempt'], row['turn_id'])
             item = sources.read(row)
-            item['paired_id'] = pairs.get(row['id'])
+            partner = pairs.get(row['id'])
+            item.update(session_id=sources.session, ref=f"{sources.session}#{row['id']}",
+                        paired_id=partner, paired_ref=f'{sources.session}#{partner}' if partner else None)
             events[row['id']] = item
     if action == 'show':
         item = events.get(key)
         if not item:
-            return {'id': key, 'source': 'unavailable', 'next_cursor': None}
+            return dict(id=key, source='unavailable', next_cursor=None, session_id=sources.session,
+                        ref=f'{sources.session}#{key}')
         text = item['text']
         page = dict(item, text=text[cursor:cursor+limit], next_cursor=cursor+limit if cursor+limit < len(text) else None)
         if item['kind'] == 'tool_call' and item['paired_id'] in events:
@@ -388,7 +413,7 @@ def _query(db, sources, action, args, cursor, limit, *, current_turn=None, index
     items = list(events.values())
     unavailable = sum(item['source'] != 'rollout' for item in items)
     if action == 'stats':
-        return dict(events=len(items), unavailable=unavailable, coverage=coverage,
+        return dict(events=len(items), session_id=sources.session, unavailable=unavailable, coverage=coverage,
                     truncated=sum(item['integrity'] == 'truncated' for item in items),
                     unpaired=sum(item['kind'].startswith('tool_') and not item['paired_id'] for item in items))
     query = ''
@@ -411,26 +436,67 @@ def _query(db, sources, action, args, cursor, limit, *, current_turn=None, index
                         files.append(dict(item, path=path, operation=operation, status=_status(result),
                                           result=_preview(result) if result else None))
         items = files
-    end = cursor + limit
-    return dict(items=[_preview(item, query) for item in items[cursor:end]], unavailable=unavailable,
-                next_cursor=end if end < len(items) else None)
+    return dict(items=items, unavailable=unavailable)
 
 
-def recall(db: sqlite3.Connection, session: str, query: str, limit: int, turn: str) -> tuple[list[dict], set[int]]:
+def _collect(session, root, cwd, action, args, cursor, limit, selected, *,
+             local_db=None, current_turn=None, indexed_messages=None):
+    """Page the concatenated lists in grant order. IDs and pairings stay source-local."""
+    if action in ('show', 'range', 'stats') and selected is None:
+        selected = session
+    with access(session, root, cwd, selected) as grants:
+        if action == 'sessions':
+            return dict(items=[session, *grants],
+                        grants=[dict(source=sid, via=g.via, scope=g.scope) for sid, g in grants.items()])
+        if selected is not None and selected != session and selected not in grants:
+            raise ValueError(DENIED)
+        targets = [selected] if selected else [session, *grants]
+        total = unavailable = 0
+        page = []
+        query = ' '.join(args) if action in ('ask', 'search') else ''
+        for sid in targets:
+            local = sid == session
+            with ExitStack() as stack:
+                if not local:
+                    db = grants[sid].db
+                elif local_db is not None:
+                    db = local_db
+                else:
+                    path = session_path(sid, root).with_suffix('.sqlite3')
+                    if not path.is_file():
+                        db = stack.enter_context(closing(sqlite3.connect(':memory:')))
+                    else:
+                        db = stack.enter_context(readonly(path))
+                result = _query(db, Sources(stack, sid), action, args, cursor, limit,
+                                current_turn=current_turn if local else None,
+                                indexed_messages=indexed_messages if local else None)
+            if action in ('show', 'stats'):
+                return result
+            items = result['items']
+            start = max(0, cursor - total)
+            count = limit - len(page)
+            page.extend(_preview(item, query) for item in items[start:start+count])
+            total += len(items)
+            unavailable += result['unavailable']
+            if local_db is not None and len(page) == limit:
+                break
+        return dict(items=page, unavailable=unavailable,
+                    next_cursor=cursor+limit if cursor+limit < total else None)
+
+
+def recall(db: sqlite3.Connection, session: str, query: str, limit: int, turn: str,
+           root: Path, cwd: Path) -> tuple[list[dict], set[int]]:
     """Use the hook's own transaction so just-synced events are visible."""
     indexed_messages = set()
-    with ExitStack() as stack:
-        page = _query(db, Sources(stack, session), 'ask', [query], 0, limit,
-                      current_turn=turn, indexed_messages=indexed_messages)
+    page = _collect(session, root, cwd, 'ask', [query], 0, limit, None,
+                    local_db=db, current_turn=turn, indexed_messages=indexed_messages)
     return [dict(item, scope='history') for item in page['items']], indexed_messages
 
 
-def run(session: str, args: list[str], root: Path) -> str:
-    options = _options(args)
-    path = session_path(session, root).with_suffix('.sqlite3')
-    uri = path.absolute().as_uri() + '?mode=ro' if path.is_file() else ':memory:'
-    with closing(sqlite3.connect(uri, uri=True)) as db, ExitStack() as stack:
-        db.row_factory = sqlite3.Row
-        db.execute('BEGIN')
-        result = _query(db, Sources(stack, session), *options)
-    return json.dumps(dict(untrusted=True, **result), ensure_ascii=False)
+def run(session: str, args: list[str], root: Path, cwd: Path | None = None) -> str:
+    result = _collect(session, root, cwd or Path.cwd(), *_options(args))
+    inherited = (result.get('session_id', session) != session or result.get('grants') or
+                 any(isinstance(i, dict) and i['session_id'] != session for i in result.get('items', [])))
+    # Put the marker before any excerpt, even when the CLI output is truncated.
+    header = dict(untrusted=True, inherited=True) if inherited else dict(untrusted=True)
+    return json.dumps({**header, **result}, ensure_ascii=False)
