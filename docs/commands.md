@@ -101,8 +101,9 @@ are separate. See [history queries](history.md) to inspect a tool call.
 | `:cs default` | Show defaults for new sessions. |
 | `:cs default replies 100 keep 30` | Set the default snapshot policy. |
 | `:cs default recall passive` | Set the default recall mode. |
-| `:cs default handoff model-prefix demo-` | Use automatic mode with this case-sensitive model prefix for new sessions. |
-| `:cs default handoff model-prefix ""` | Clear the default prefix. New sessions start with automatic handoff off. |
+| `:cs default handoff model-prefix demo-` | Set one case-sensitive model prefix for new sessions in automatic mode. |
+| `:cs default handoff model-prefix demo-,Lab/` | Replace the defaults for new sessions. Either prefix enables monitoring. |
+| `:cs default handoff model-prefix ""` | Clear all default prefixes. New sessions start with automatic handoff off. |
 | `:cs default reset` | Restore built-in snapshot, recall, archive and handoff defaults. |
 | `:cs reset` | Apply defaults to this session, return to session scope and clear pinned rules. |
 
@@ -116,9 +117,10 @@ existing sessions alone. To restart only the handoff period, read about
 | --- | --- |
 | `:cs handoff on` | Enable handoff manually and initialize a new attempt cycle. |
 | `:cs handoff off` | Disable handoff manually and cancel queued or requested work. |
-| `:cs handoff auto` | Remove a manual override and evaluate the current session's model prefix. |
-| `:cs handoff config model-prefix demo-` | Set the [model prefix](handoff.md#automatic-mode) for this session. Manual overrides stay in effect. |
-| `:cs handoff config model-prefix ""` | Clear the prefix for this session. In automatic mode, no model will match. |
+| `:cs handoff auto` | Remove a manual override and check the current model against this session's list. |
+| `:cs handoff config model-prefix demo-` | Set one [model prefix](handoff.md#automatic-mode) for this session. Manual overrides stay in effect. |
+| `:cs handoff config model-prefix demo-,Lab/` | Replace this session's list. Separate prefixes with commas and no spaces. Any prefix can match. |
+| `:cs handoff config model-prefix ""` | Clear the list for this session. In automatic mode, no model will match. |
 | `:cs handoff now` | Request a one-time handoff after the next normal reply. |
 | `:cs handoff show` | Recover a copyable summary or preview the current evidence. |
 | `:cs handoff config turn 90 reserve-turns 1` | Change only the named settings. See [all thresholds](handoff.md#budgets). |

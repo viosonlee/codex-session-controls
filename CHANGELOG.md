@@ -2,13 +2,24 @@
 
 ## Unreleased
 
-- Added the [MIT License](LICENSE) to the source and Python distributions.
-- Automatic handoff now uses a configurable, case-sensitive model prefix
-  across providers. The built-in prefix is empty, so automatic handoff starts
-  off. Set `:cs handoff config model-prefix demo-` for this session or
-  `:cs default handoff model-prefix demo-` for new sessions. Existing manual
-  switches are preserved. Users of the earlier development rule must set
-  their own prefix.
+## 0.4.0
+
+### Upgrade
+
+Use the 0.4.0 wheel or update your checkout. Check `:cs handoff status`
+for the active mode. To follow model prefixes in a session that you
+previously switched on or off manually, configure the list and run
+`:cs handoff auto`. New sessions start with no matching prefixes unless
+you set a local default.
+
+### Changes
+
+- Automatic handoff accepts one or more case-sensitive model prefixes
+  across providers. The built-in list is empty, so monitoring starts off.
+  Use `:cs handoff config model-prefix demo-` for this session or
+  `:cs default handoff model-prefix demo-,Lab/` for new sessions. Any listed
+  prefix can match. Existing single prefixes and manual switches are preserved.
+  Users of the earlier built-in rule must configure their own prefixes.
 - Handoff status shows the mode, model and prefix match. Hooks check new
   local rollout records when the event omits the model. Switching models
   preserves pending requests, saved handoffs and recovery evidence.
@@ -23,6 +34,7 @@
   can now save a recovery draft and receive a wrap-up instruction before
   the provider stops accepting requests. The default trigger is 90 estimated
   requests, with 10 reserved out of 100. Existing turn and token limits still apply.
+- Added the MIT License to the source and Python distributions.
 
 ## 0.3.0
 

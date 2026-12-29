@@ -38,8 +38,8 @@ tool's data directory. Changing the data root does not relocate them.
 Keep local files and backups private. Uninstalling the handlers leaves
 existing data intact.
 
-Keep the data directory outside any checkout you share. Use a non-sensitive
-model prefix. The status commands can display both the prefix and the model
+Keep the data directory outside any checkout you share. Use non-sensitive
+model prefixes. Status commands can display the entire prefix list and model
 name. Review those fields before sharing output. Check outgoing commits as
 well as the current files when removing local settings from a project.
 

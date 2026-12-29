@@ -33,7 +33,7 @@ python3 -m codex_session_controls.cli doctor
 
 `:cs` 命令成功被拦截时，无需发起模型请求。桌面应用和 IDE 能否使用这些命令，取决于当前会话是否执行本地 `UserPromptSubmit` Hook 并展示结果。项目尚未逐一实测这些客户端。若模型直接回答了命令，请先看[排障指南](docs/setup.md#troubleshooting)。
 
-**版本区别**　本页对应仓库源码。按模型自动开启交接、`handoff auto` 和请求次数预算属于[尚未发布的功能](CHANGELOG.md#unreleased)。0.3.0 安装包不包含这些改动，可通过 `:cs help` 核对当前支持的命令。
+**版本说明**　[0.4.0](CHANGELOG.md#040) 新增按模型名前缀自动开启交接、`handoff auto` 和请求次数预算。可通过 `:cs help` 核对当前支持的命令。
 
 ## 从一次任务开始
 
@@ -59,14 +59,16 @@ automatic match: no
 
 ### 什么时候会自动交接
 
-新会话默认使用 `auto` 模式，未设置模型名前缀时自动交接关闭。设置后，只有模型名以该前缀开头时才会自动开启。匹配区分大小写，供应商不限。例如，`demo-` 可以匹配 `demo-large`。
+新会话默认使用 `auto` 模式，内置前缀列表为空，自动交接关闭。可自行设置一个或多个模型名前缀。模型名以其中**任意一个**开头就开启监控，匹配区分大小写，供应商不限。达到下方任一用量触发点后才会请求交接。
 
-| 作用范围 | 设置示例 | 清除前缀 |
-| --- | --- | --- |
-| 当前会话 | `:cs handoff config model-prefix demo-` | `:cs handoff config model-prefix ""` |
-| 以后新建的会话 | `:cs default handoff model-prefix demo-` | `:cs default handoff model-prefix ""` |
+| 作用范围 | 单个前缀 | 多个前缀 | 清空列表 |
+| --- | --- | --- | --- |
+| 当前会话 | `:cs handoff config model-prefix demo-` | `:cs handoff config model-prefix demo-,Lab/` | `:cs handoff config model-prefix ""` |
+| 以后新建的会话 | `:cs default handoff model-prefix demo-` | `:cs default handoff model-prefix demo-,Lab/` | `:cs default handoff model-prefix ""` |
 
-修改默认值不会改变已保存的会话。旧会话保留手动开关。使用过旧版内置匹配规则的会话需要自行设置前缀。前缀以明文保存在本地，分享状态输出前请检查模型名和前缀。
+多个前缀用英文逗号分隔，不加空格。`demo-,Lab/` 可以匹配 `demo-large` 和 `Lab/small`，不会匹配 `Demo-large` 或 `other/demo-large`。每次设置都会替换整个列表，重复项会合并。`demo-,,Lab/` 这样的空项会导致整次修改被拒绝。
+
+修改默认值只影响新会话。用 `:cs default` 检查默认值，用 `:cs handoff status` 检查当前会话。若 `handoff mode` 显示 `manual`，设置列表后再发送 `:cs handoff auto` 恢复按模型名判断。前缀以明文保存在本地，分享状态输出前请检查模型名和前缀。
 
 开启后，工具会监控以下三项用量。
 

@@ -33,35 +33,48 @@ monitoring is active and no handoff has been requested yet.
 
 ## Automatic mode
 
-New sessions start in `auto` mode with no model prefix. Automatic handoff
-stays off until you set a prefix that matches the model or turn it on manually.
-Choose the scope you want and send one command at a time.
+New sessions start in `auto` mode with an empty list. Monitoring turns on
+when the model name starts with **any** configured prefix. The match is
+case-sensitive and independent of the provider. A match enables monitoring.
+The [budgets](#budgets) determine when the hook requests a handoff.
 
-| Scope | Set a prefix | Clear it |
-| --- | --- | --- |
-| This session | `:cs handoff config model-prefix demo-` | `:cs handoff config model-prefix ""` |
-| New sessions | `:cs default handoff model-prefix demo-` | `:cs default handoff model-prefix ""` |
+| Scope | One prefix | Multiple prefixes | Clear all |
+| --- | --- | --- | --- |
+| This session | `:cs handoff config model-prefix demo-` | `:cs handoff config model-prefix demo-,Lab/` | `:cs handoff config model-prefix ""` |
+| New sessions | `:cs default handoff model-prefix demo-` | `:cs default handoff model-prefix demo-,Lab/` | `:cs default handoff model-prefix ""` |
 
-The prefix matches the start of the model name, including case. For example,
-`demo-` matches `demo-large` and leaves `Demo-large` and `other/demo-large` off.
-The provider has no effect. Use a printable prefix without whitespace. The
-prefix is saved in plain text and shown in status output. Keep sensitive
-values out of it.
+For example, `demo-,Lab/` matches `demo-large` and `Lab/small` and leaves
+`Demo-large` and `other/demo-large` off. Each command replaces the whole
+list. Separate printable prefixes with commas and no whitespace. Duplicates
+are removed. An empty entry such as `demo-,,Lab/` rejects the entire change.
+Use `""` alone to clear the list. Prefixes are stored in plain text and appear
+in status output. Keep sensitive values out of them.
 
-- **This session.** In automatic mode, changing the prefix checks the model
+To switch a manually enabled session to two prefixes, send each line separately.
+
+```text
+:cs handoff config model-prefix demo-,Lab/
+:cs handoff auto
+:cs handoff status
+```
+
+Check for `handoff mode: auto` and `model prefix: demo-,Lab/`. A matching
+model reports `automatic match: yes`. Check `handoff` for the effective switch.
+
+- **This session.** In automatic mode, changing the list checks the model
   immediately. Manual `:cs handoff on` and `:cs handoff off` stay in effect
   until `:cs handoff auto` clears the override. Check `:cs handoff status`
-  for the effective switch, mode, prefix, model and match.
-- **New sessions.** Setting or clearing the default prefix selects automatic
+  for the effective switch, mode, prefixes, model and match.
+- **New sessions.** Setting or clearing the default list selects automatic
   mode for future sessions. Check `:cs default` to see the rule. Saved sessions
   keep their settings. Older sessions with a manual switch keep that switch.
-  If you used a development version with a built-in prefix, set a prefix for
-  each existing automatic session you want to keep using.
+  A previously saved single prefix remains one literal prefix. If you used
+  a development version with a built-in prefix, configure your own list.
 - **Model changes.** The hook prefers the event's `model`. When it is missing,
   the hook checks new local `turn_context` records and uses the last known
   model while its cache is valid. A new session with an unknown model starts
   off. A queued or requested handoff can finish before a rule change takes
-  effect. Changing the model or prefix never restarts a completed or failed
+  effect. Changing the model or list never restarts a completed or failed
   handoff.
 
 Manual `on` starts a new attempt cycle. Manual `off` cancels an armed or

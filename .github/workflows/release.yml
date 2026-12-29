@@ -1,8 +1,8 @@
-name: Publish Codex Session Controls 0.3.0
+name: Publish Codex Session Controls 0.4.0
 
 on:
   push:
-    tags: ['v0.3.0']
+    tags: ['v0.4.0']
 
 permissions:
   contents: write

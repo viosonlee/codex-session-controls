@@ -34,23 +34,24 @@ def apply_handoff_model(memory: Memory, state: SessionState, *, model: object,
         return
     path = model_rollout(meta, transcript_path)
     previous = meta.get('model')
-    name, match = handoff_model(memory, state.session_id, path, model, turn_id,
-                                prefix=policy.model_prefix) or (None, None)
-    meta.update(model=name, handoff_auto_match=match)
-    if match and name and '[REDACTED]' in name:
-        meta['handoff_prefix_hash'] = sha256(policy.model_prefix.encode()).hexdigest()
+    name, matches = handoff_model(memory, state.session_id, path, model, turn_id,
+                                  prefixes=policy.model_prefixes) or (None, [])
+    meta.update(model=name, handoff_auto_match=bool(matches) if name else None)
+    meta.pop('handoff_prefix_hash', None)
+    if matches and name and '[REDACTED]' in name:
+        meta['handoff_prefix_hashes'] = [sha256(p.encode()).hexdigest() for p in matches]
     else:
-        meta.pop('handoff_prefix_hash', None)
+        meta.pop('handoff_prefix_hashes', None)
     if policy.mode != 'auto':
         return
     if name is None and not restore and not previous:
         # A model-less event alone cannot override a previously enabled policy.
         return
-    enabled = bool(match) and not policy.reserve_error()
+    enabled = bool(matches) and not policy.reserve_error()
     if meta['handoff_state'] in {'requested', 'armed'}:
         # Clearing the rule disables monitoring, but the active request is
         # independent of that switch and still finishes normally.
-        if not policy.model_prefix:
+        if not policy.model_prefixes:
             policy.enabled = False
         meta['handoff_deferred_enabled'] = enabled
         return

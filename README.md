@@ -59,9 +59,8 @@ model: demo-large
 automatic match: no
 ```
 
-**Version note.** This guide follows the source tree. Model-based handoff and
-the request budget are [unreleased changes](CHANGELOG.md#unreleased). The
-0.3.0 wheel predates them. Check `:cs help` for the installed command set.
+**Version note.** [Version 0.4.0](CHANGELOG.md#040) adds model-based handoff
+and an estimated request budget. Check `:cs help` for the installed command set.
 
 ## Defaults and controls
 
@@ -69,12 +68,14 @@ the request budget are [unreleased changes](CHANGELOG.md#unreleased). The
   context usage, with `keep 20`. Codex controls native compaction. Automatic
   recall can add up to three excerpts to a prompt. Use `:cs recall off` to
   pause recall or `:cs off` to pause local recording, snapshots and injection.
-- **Handoff.** Automatic handoff starts off. To enable it for models such as
-  `demo-large`, set `:cs handoff config model-prefix demo-` in this session
-  or `:cs default handoff model-prefix demo-` for new sessions. Matching is
-  case-sensitive and ignores the provider. Manual `:cs handoff on` and
-  `:cs handoff off` take priority until you run `:cs handoff auto`.
-  See [automatic mode](docs/handoff.md#automatic-mode) to clear a prefix.
+- **Handoff.** Automatic handoff starts off with an empty prefix list. Use
+  `:cs handoff config model-prefix demo-` for one prefix in this session.
+  Use `:cs default handoff model-prefix demo-,Lab/` for two in new sessions.
+  Both commands accept one or more comma-separated prefixes without spaces.
+  A model name starting with any listed prefix matches, regardless of provider.
+  Matching is case-sensitive. Manual `:cs handoff on` and `:cs handoff off`
+  take priority until you run `:cs handoff auto`. See [automatic mode](docs/handoff.md#automatic-mode)
+  for examples of replacing or clearing the list.
 - **Privacy.** Session messages are stored locally in plain text. Pinned rules,
   recalled excerpts and handoff material can enter model context. History
   archives start off. A copied handoff grants no access to another session.

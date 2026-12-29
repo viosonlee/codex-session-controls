@@ -22,13 +22,13 @@ from .state import (
     load_defaults,
     load_state,
     locked_file,
+    normalize_model_prefixes,
     save_defaults,
     save_state,
     session_controls_home,
     session_path,
     update_state,
     utc_now,
-    valid_model_prefix,
 )
 
 from .update import UpdateError, update_project
@@ -62,10 +62,12 @@ def _nonnegative(value: str, name: str) -> int:
     return _integer(value, name, 0)
 
 
-def _model_prefix(value: str) -> str:
-    if not valid_model_prefix(value):
-        raise CommandError('model-prefix must be printable and contain no whitespace or credentials')
-    return value
+def _model_prefixes(value: str) -> list[str]:
+    prefixes = normalize_model_prefixes(value.split(',') if value else [])
+    if prefixes is None:
+        raise CommandError('model-prefix requires comma-separated, nonempty printable prefixes '
+                           'without whitespace or credentials. Use "" to clear all prefixes.')
+    return prefixes
 
 
 def _policy_from_tokens(tokens: list[str], current: Compression | None = None) -> Compression:
@@ -232,8 +234,8 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
             value.update(_recall_settings(tokens[1:]))
         elif tokens[0] == 'handoff':
             if len(tokens) != 3 or tokens[1] != 'model-prefix':
-                raise CommandError('usage: default handoff model-prefix PREFIX (use "" to clear)')
-            value['handoff'].update(mode='auto', enabled=False, model_prefix=_model_prefix(tokens[2]))
+                raise CommandError('usage: default handoff model-prefix PREFIX[,PREFIX...] (use "" to clear)')
+            value['handoff'].update(mode='auto', enabled=False, model_prefixes=_model_prefixes(tokens[2]))
         else:
             current = Compression(**value['compression'])
             policy = ['replies', *tokens[1:]] if tokens[0] == 'on' else tokens
@@ -292,8 +294,8 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
     if 'handoff_pending_tokens' in meta:
         remaining = 0
     output = meta.get('handoff_output_path') if meta.get('handoff_state') == 'delivered' else None
-    model, matches = cached_model(meta, state.handoff.model_prefix) or (None, None)
-    match = 'unknown' if matches is None else ('yes' if matches else 'no')
+    model, matches = cached_model(meta, state.handoff.model_prefixes) or (None, None)
+    match = 'unknown' if model is None else ('yes' if matches else 'no')
     lines = [
         f"handoff: {'on' if state.handoff.enabled else 'off'}",
         f"handoff mode: {state.handoff.mode}",
@@ -349,7 +351,7 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
     action = tokens[0].lower() if tokens else 'status'
     if action == 'config':
         if len(tokens) < 3 or len(tokens[1:]) % 2:
-            raise CommandError('usage: handoff config model-prefix PREFIX token N turn N request N reserve-tokens N reserve-turns N reserve-requests N attempts N')
+            raise CommandError('usage: handoff config model-prefix PREFIX[,PREFIX...] token N turn N request N reserve-tokens N reserve-turns N reserve-requests N attempts N')
         names = {'token': 'token_threshold', 'turn': 'turn_threshold',
                  'reserve-tokens': 'reserve_tokens', 'reserve-turns': 'reserve_turns',
                  'request': 'request_threshold', 'reserve-requests': 'reserve_requests',
@@ -357,7 +359,7 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
         updated = {}
         for name, raw in zip(tokens[1::2], tokens[2::2]):
             if name == 'model-prefix':
-                updated['model_prefix'] = _model_prefix(raw)
+                updated['model_prefixes'] = _model_prefixes(raw)
                 continue
             if name not in names:
                 raise CommandError(f'unknown handoff setting: {name}')
@@ -374,7 +376,7 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             if policy.token_cutoff(None) != state.handoff.token_cutoff(None):
                 memory.meta.pop('handoff_draft_for_tokens', None)
             state.handoff = policy
-            if 'model_prefix' in updated:
+            if 'model_prefixes' in updated:
                 recheck_model(memory, state)
             save_state(state, root)
             return _handoff_status(state, memory)
@@ -472,9 +474,9 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs reset — restore defaults for this session",
             ":cs recall on|off|auto|passive|deep|last|stats",
             ":cs handoff status|config|on|off|auto|now|show|reset",
-            ":cs handoff auto — follow the case-sensitive model prefix (off when unset)",
-            ':cs handoff config model-prefix PREFIX — set this session’s prefix, use "" to clear',
-            ':cs default handoff model-prefix PREFIX — set the prefix for new sessions, use "" to clear',
+            ":cs handoff auto — match any case-sensitive model prefix (off when unset)",
+            ':cs handoff config model-prefix PREFIX[,PREFIX...] — replace this session’s list, use "" to clear',
+            ':cs default handoff model-prefix PREFIX[,PREFIX...] — set new session defaults, use "" to clear',
             ":cs handoff config request 100 reserve-requests 10 — set the estimated model request budget",
             ":cs history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
             ":cs history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE",

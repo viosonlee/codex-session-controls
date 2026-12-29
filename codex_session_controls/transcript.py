@@ -235,24 +235,25 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str, *, model_only: boo
         yield Record(offset, end, checksum, entry, prefix)
 
 
-def _model_identity(value: object, prefix: str) -> tuple[str, bool] | None:
-    """Match the original name, but only retain a single masked, printable label."""
+def _model_identity(value: object, prefixes: list[str]) -> tuple[str, list[str]] | None:
+    """Match before masking. Return only the safe name and configured matches."""
     if isinstance(value, str) and value.isprintable() and value.strip():
-        return redact(value), bool(prefix) and value.startswith(prefix)
+        return redact(value), [p for p in prefixes if value.startswith(p)]
     return None
 
 
-def cached_model(meta: dict, prefix: str) -> tuple[str, bool] | None:
-    identity = _model_identity(meta.get('model'), prefix)
-    if not identity or not prefix or '[REDACTED]' not in identity[0]:
+def cached_model(meta: dict, prefixes: list[str]) -> tuple[str, list[str]] | None:
+    identity = _model_identity(meta.get('model'), prefixes)
+    if not identity or not prefixes or '[REDACTED]' not in identity[0]:
         return identity
-    # A masked portion cannot prove a match for a different rule. Reuse
-    # the original match only when it was made with this exact prefix.
+    # Never match the mask itself. A hidden match is evidence only for
+    # the exact prefix that matched, even after editing or reordering the list.
     name = identity[0]
     visible = name.partition('[REDACTED]')[0]
-    same_match = (meta.get('handoff_auto_match') is True
-                  and meta.get('handoff_prefix_hash') == sha256(prefix.encode()).hexdigest())
-    return name, visible.startswith(prefix) or same_match
+    hashes = meta.get('handoff_prefix_hashes', [meta.get('handoff_prefix_hash')])
+    if meta.get('handoff_auto_match') is not True or not isinstance(hashes, list):
+        hashes = []
+    return name, [p for p in prefixes if visible.startswith(p) or sha256(p.encode()).hexdigest() in hashes]
 
 
 def _local_context(memory: Memory, session_id: str, entry: dict, inherited: bool, turn_id: str) -> bool:
@@ -281,10 +282,10 @@ def model_rollout(meta: dict, path: str | Path | None) -> str | Path | None:
 
 
 def handoff_model(memory: Memory, session_id: str, path: str | Path | None,
-                  model: object, turn_id: str = '', *, prefix: str) -> tuple[str, bool] | None:
+                  model: object, turn_id: str = '', *, prefixes: list[str]) -> tuple[str, list[str]] | None:
     """Prefer the live model. Only newer, local turn contexts may supersede it."""
-    live = _model_identity(model, prefix)
-    cached = cached_model(memory.meta, prefix)
+    live = _model_identity(model, prefixes)
+    cached = cached_model(memory.meta, prefixes)
     if not path:
         if live:
             # A session can start before Codex supplies a transcript path.
@@ -328,7 +329,7 @@ def handoff_model(memory: Memory, session_id: str, path: str | Path | None,
                         cursor['inherited'] = bool(payload.get('forked_from_id') or payload.get('id') != session_id)
                 elif (entry.get('type') == 'turn_context' and record.offset >= cursor.get('live_until', 0)
                       and _local_context(memory, session_id, entry, cursor.get('inherited', False), turn_id)):
-                    cached = _model_identity(payload.get('model'), prefix) or cached
+                    cached = _model_identity(payload.get('model'), prefixes) or cached
             if cursor['offset'] >= cursor.get('live_until', 0):
                 cursor.pop('live_until', None)
             cursor.update(path=str(path), mtime_ns=stat.st_mtime_ns)

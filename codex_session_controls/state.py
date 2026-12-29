@@ -29,10 +29,15 @@ DEFAULT_HANDOFF_REQUEST_THRESHOLD = 100
 DEFAULT_HANDOFF_RESERVE_REQUESTS = 10
 
 
-def valid_model_prefix(value: object) -> bool:
-    """An empty string clears the rule. Never save a recognized secret as a prefix."""
-    return (isinstance(value, str) and value.isprintable()
-            and not any(ch.isspace() for ch in value) and redact(value) == value)
+def normalize_model_prefixes(value: object) -> list[str] | None:
+    """Validate the whole rule. Only an empty list clears it."""
+    if not isinstance(value, list):
+        return None
+    for prefix in value:
+        if (not isinstance(prefix, str) or not prefix or not prefix.isprintable()
+                or any(ch.isspace() for ch in prefix) or redact(prefix) != prefix):
+            return None
+    return list(dict.fromkeys(value))
 
 
 @dataclass
@@ -57,7 +62,12 @@ class HandoffPolicy:
     reserve_requests: int = DEFAULT_HANDOFF_RESERVE_REQUESTS
     # An explicit handoff on/off overrides the model rule for this session.
     mode: str = "auto"
-    model_prefix: str = ""
+    model_prefixes: list[str] = field(default_factory=list)
+
+    @property
+    def model_prefix(self) -> str:
+        """Keep the original single-prefix status format."""
+        return ",".join(self.model_prefixes)
 
     def reserve_error(self) -> str | None:
         errors = []
@@ -226,16 +236,19 @@ def _normalize(raw: dict[str, Any], session_id: str, *, defaults: bool = False) 
         # old default. Preserve both switch positions. A defaults file with
         # the old built-in off value still lets new sessions follow the model.
         handoff_mode = "auto" if defaults and not handoff_enabled else "manual"
-    model_prefix = handoff_raw.get("model_prefix", "")
-    if not valid_model_prefix(model_prefix):
-        model_prefix = ""
-    if handoff_mode == "auto" and (defaults or not model_prefix):
+    raw_prefixes = handoff_raw.get("model_prefixes")
+    if "model_prefixes" not in handoff_raw:
+        # A comma in a previously saved single prefix was literal.
+        legacy = handoff_raw.get("model_prefix")
+        raw_prefixes = [legacy] if legacy else []
+    model_prefixes = normalize_model_prefixes(raw_prefixes) or []
+    if handoff_mode == "auto" and (defaults or not model_prefixes):
         # A cached match is only meaningful within a session with a configured rule.
         handoff_enabled = False
     handoff = HandoffPolicy(
         enabled=handoff_enabled,
         mode=handoff_mode,
-        model_prefix=model_prefix,
+        model_prefixes=model_prefixes,
         token_threshold=_positive_int(handoff_raw.get("token_threshold"), DEFAULT_HANDOFF_TOKEN_THRESHOLD),
         turn_threshold=_positive_int(handoff_raw.get("turn_threshold"), DEFAULT_HANDOFF_TURN_THRESHOLD),
         reserve_tokens=_nonnegative_int(handoff_raw.get("reserve_tokens"), DEFAULT_HANDOFF_RESERVE_TOKENS),

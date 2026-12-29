@@ -1,5 +1,6 @@
 """Automatic handoff with synthetic events, rollouts and session settings."""
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import tempfile
@@ -71,6 +72,80 @@ class ModelHandoffPolicyTests(unittest.TestCase):
         self.assertFalse(load_state('last', self.root).handoff.enabled)
         self.assertEqual(load_state('last', self.root).recall_mode, 'deep')
 
+    def test_default_list_matches_any_prefix_and_is_copied_once(self):
+        self.event('SessionStart', model='Lab/old')
+        result = execute_command('sid', 'default handoff model-prefix demo-,Lab/,demo-', self.root)
+        self.assertIn('model prefix: demo-,Lab/', result)
+        self.assertEqual(self.state().handoff.model_prefixes, ['demo'])
+        self.assertFalse(self.state().handoff.enabled)
+        for sid, model, expected in (('first', 'demo-large', True), ('second', 'Lab/small', True),
+                                     ('case', 'lab/small', False), ('inside', 'other/demo-large', False)):
+            with self.subTest(model=model):
+                self.event('SessionStart', session_id=sid, model=model, model_provider='Lab/')
+                policy = load_state(sid, self.root).handoff
+                self.assertEqual(policy.model_prefixes, ['demo-', 'Lab/'])
+                self.assertEqual(policy.enabled, expected)
+        execute_command('sid', 'default handoff model-prefix ""', self.root)
+        self.assertEqual(load_state('fresh', self.root).handoff.model_prefixes, [])
+        self.assertTrue(load_state('second', self.root).handoff.enabled)
+
+    def test_session_list_replaces_rechecks_and_respects_manual_mode(self):
+        self.event('SessionStart', model='Lab/one')
+        result = self.command('config turn 110 model-prefix demo-,Lab/')
+        self.assertIn('handoff: on', result)
+        self.assertIn('automatic match: yes', result)
+        self.assertIn('model prefix: demo-,Lab/', self.command('status'))
+        self.assertIn('handoff: off', self.command('config model-prefix demo-,test-'))
+        self.append(model='test-latest')
+        self.event('PostToolUse')
+        self.assertTrue(self.state().handoff.enabled)
+        self.command('off')
+        self.assertIn('handoff: off', self.command('config model-prefix custom,test-'))
+        self.assertIn('handoff: on', self.command('auto'))
+        self.assertIn('handoff: off', self.command('config model-prefix ""'))
+        self.assertEqual(self.state().handoff.turn_threshold, 110)
+        self.assertEqual(load_state('other', self.root).handoff.model_prefixes, ['demo'])
+
+    def test_legacy_prefix_migrates_as_one_literal_and_invalid_lists_fail_closed(self):
+        path = session_path('sid', self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        legacy = dict(mode='auto', enabled=True, model_prefix='a,b', turn_threshold=109)
+        path.write_text(json.dumps(dict(schema=4, handoff=legacy)))
+        self.event('SessionStart', model='a-model')
+        self.assertEqual(self.state().handoff.model_prefixes, ['a,b'])
+        self.assertFalse(self.state().handoff.enabled)
+        self.event('PostToolUse', model='a,b-model')
+        self.assertTrue(self.state().handoff.enabled)
+        for invalid in (None, 'a,b', ['a', ''], ['a', 42], ['a', 'token=synthetic-canary']):
+            with self.subTest(invalid=invalid):
+                path.write_text(json.dumps(dict(schema=4, handoff=dict(legacy, model_prefixes=invalid))))
+                self.assertEqual(self.state().handoff.model_prefixes, [])
+                self.assertFalse(self.state().handoff.enabled)
+                self.assertEqual(self.state().handoff.turn_threshold, 109)
+                self.assertNotIn('synthetic-canary', self.command('status'))
+
+    def test_masked_model_keeps_only_verified_matches_after_list_edit(self):
+        self.command('config model-prefix other,demo,demo_')
+        self.event('SessionStart', model='demo_token=synthetic-canary')
+        self.assertTrue(self.state().handoff.enabled)
+        self.assertIn('handoff: on', self.command('config model-prefix demo_,another'))
+        self.assertIn('handoff: off', self.command('config model-prefix another,other'))
+        self.assertNotIn('synthetic-canary', str(self.meta()))
+        self.assertNotIn('handoff_prefix_hashes', self.meta())
+
+    def test_legacy_defaults_and_masked_cache_keep_the_verified_prefix(self):
+        defaults_path(self.root).write_text(json.dumps(dict(
+            schema=4, handoff=dict(mode='auto', model_prefix='old-', turn_threshold=110))))
+        self.assertEqual(self.state().handoff.model_prefixes, ['old-'])
+        self.assertEqual(self.state().handoff.turn_threshold, 110)
+        with journal('sid', self.root) as memory:
+            memory.meta.update(model='[REDACTED]', handoff_auto_match=True,
+                               handoff_prefix_hash=sha256(b'old-').hexdigest())
+        self.assertIn('handoff: on', self.command('config model-prefix new-,old-'))
+        self.assertNotIn('handoff_prefix_hash', self.meta())
+        self.assertIn('handoff: off', self.command('config model-prefix new-'))
+        self.assertIn('model prefix: old-', execute_command('sid', 'default', self.root))
+
     def test_current_prefix_rechecks_the_live_then_cached_name_and_can_be_cleared(self):
         self.event('SessionStart', model='other')
         result = self.event(prompt=':cs handoff config model-prefix Lab/ turn 105', model='Lab/model')
@@ -99,7 +174,8 @@ class ModelHandoffPolicyTests(unittest.TestCase):
         for path, command in ((session_path('sid', self.root), 'handoff config turn 105 model-prefix'),
                               (defaults_path(self.root), 'default handoff model-prefix')):
             before = path.read_bytes()
-            for value in ('" "', '"two words"', '"bad\\nline"'.replace('\\n', '\n'), 'token=synthetic-canary'):
+            for value in ('" "', '"two words"', '"bad\\nline"'.replace('\\n', '\n'), 'token=synthetic-canary',
+                          ',', 'a,', ',b', 'a,,b', '"a, b"', 'demo,token=synthetic-canary'):
                 with self.subTest(command=command, value=value):
                     reply = self.event(prompt=f':cs {command} {value}')['reason']
                     self.assertIn('error:', reply)

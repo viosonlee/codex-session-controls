@@ -41,12 +41,12 @@ the next hook invocation.
 ## Install from a wheel
 
 Use this alternative if you already have a release wheel. For example, with
-the 0.3.0 wheel in the current directory on a POSIX system, run the following
+the 0.4.0 wheel in the current directory on a POSIX system, run the following
 in a directory **outside the source checkout**.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install ./codex_session_controls-0.3.0-py3-none-any.whl
+.venv/bin/python -m pip install ./codex_session_controls-0.4.0-py3-none-any.whl
 .venv/bin/codex-session-controls install
 .venv/bin/codex-session-controls doctor
 ```
@@ -91,6 +91,20 @@ python3 -m codex_session_controls.cli current status
 python3 -m codex_session_controls.cli current handoff status
 python3 -m codex_session_controls.cli current recall stats
 python3 -m codex_session_controls.cli current history stats
+```
+
+To configure [automatic handoff](handoff.md#automatic-mode) after installation,
+choose your own model name prefixes. The first two commands below set and
+check the local defaults for new sessions. The others apply the same rule to
+the current thread and remove its manual override. Use `demo-` alone to match
+one prefix, `demo-,Lab/` for either prefix, or `""` to clear the list.
+
+```sh
+python3 -m codex_session_controls.cli default handoff model-prefix demo-,Lab/
+python3 -m codex_session_controls.cli default
+python3 -m codex_session_controls.cli current handoff config model-prefix demo-,Lab/
+python3 -m codex_session_controls.cli current handoff auto
+python3 -m codex_session_controls.cli current handoff status
 ```
 
 In an external terminal, replace `SESSION_ID` with the full ID of a session
@@ -153,6 +167,6 @@ Uninstall leaves the [session files](../SECURITY.md#local-files) in place.
 | `missing CODEX_THREAD_ID` | Use `current` inside the active thread. For your own sessions in an external terminal, see [terminal access](#terminal-access). |
 | `handoff auto` is unknown | Check `:cs help`, the installed checkout or wheel, and the path listed in `/hooks`. The 0.3.0 wheel predates this command. |
 | Usage shows `unknown` | The rollout may be missing, delayed or lack usage records. Inspect `transcript` in `:cs doctor`. Unknown usage is not a zero balance. |
-| A matching model stays off | Check `model prefix`, `handoff mode`, `config error` and pending work in `:cs handoff status`. The prefix starts unset. Changing defaults affects new sessions only. See [automatic mode](handoff.md#automatic-mode). |
+| A matching model stays off | Check `model prefix`, `handoff mode`, `config error` and pending work in `:cs handoff status`. The prefix list starts empty. Changing defaults affects new sessions only. See [automatic mode](handoff.md#automatic-mode). |
 | History has no events | Check `:cs history stats`, recording mode, the rollout and `CODEX_SESSION_CONTROLS_HISTORY`. Manual queries read the existing index. |
 | A hook failed | Check the event name, time and error category in `:cs doctor`. Reproduce with synthetic data before [reporting a problem](../CONTRIBUTING.md). |
