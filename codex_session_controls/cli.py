@@ -9,6 +9,7 @@ import sqlite3
 import sys
 
 from .commands import CommandError, execute_command
+from .archive import archive_sync
 from .install import install, uninstall
 from .memory import journal
 from .state import load_state, locked_file, session_controls_home, session_path
@@ -72,7 +73,10 @@ def main(argv: list[str] | None = None) -> int:
                 if not path.is_file():
                     raise ValueError('missing transcript file')
                 with journal(sid, root) as memory:
+                    memory.meta['archive_enabled'] = bool(state.archive.enabled)
                     sync(memory, path, sid)
+                    if memory.meta['archive_enabled']:
+                        archive_sync(memory, root, sid)
                     memory.checkpoint(state.compression)
             print(execute_command(sid, 'recall stats', root))
         else:

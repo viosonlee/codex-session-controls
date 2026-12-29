@@ -12,6 +12,7 @@ import sqlite3
 import stat
 
 from .history_access import DENIED, access, readonly
+from .archive import read_event
 from .memory import excerpt, terms
 from .redaction import redact
 from .state import session_path
@@ -91,9 +92,10 @@ def _text(payload: dict, field: str) -> str:
 
 class Sources:
     """Open each indexed generation once per query and check every location used."""
-    def __init__(self, stack: ExitStack, session: str):
+    def __init__(self, stack: ExitStack, session: str, root: Path | None = None):
         self.stack = stack
         self.session = session
+        self.root = root
         self.files = {}
 
     def _open(self, row):
@@ -124,21 +126,37 @@ class Sources:
     def read(self, row) -> dict:
         item = {k: row[k] for k in ('id', 'kind', 'created', 'integrity', 'tool_name', 'call_id')}
         item.update(source='changed', redacted=False, text='')
+
+        def use_archive() -> bool:
+            archived = read_event(self.root, self.session, row['id'], row['generation']) if self.root else None
+            if archived is None:
+                return False
+            # Inherited CLI responses are untrusted transport data. They must
+            # stay unavailable even when the rollout itself has disappeared.
+            if item['kind'] == 'tool_result' and _INHERITED.search(archived['text']):
+                item['source'] = 'unavailable'
+                return True
+            item.update(source='archive', archived=True, redacted=bool(archived.get('redacted')),
+                        integrity=archived['integrity'], text=archived['text'])
+            return True
+
         generation = row['generation']
         if generation not in self.files:
             self.files[generation] = self._open(row)
         stream = self.files[generation]
         if isinstance(stream, str):
             item['source'] = stream
+            use_archive()
             return item
         start, end = row['offset'], row['end_offset']
         if not row['start_offset'] <= start < end <= row['boundary']:
+            use_archive()
             return item
         try:
             stream.seek(start)
             raw = stream.read(end - start)
             if not raw.endswith(b'\n') or sha256(raw).hexdigest() != row['line_sha256']:
-                return item
+                raise ValueError('history source changed')
             body = _text(json.loads(raw)['payload'], row['field'])
             # A CLI response can itself be recorded as a local tool result.
             # Never let that copy outlive the source grant or serve stale text.
@@ -149,6 +167,7 @@ class Sources:
             item.update(source='rollout', redacted=body != safe, text=safe)
         except (OSError, KeyError, TypeError, ValueError, RecursionError):
             pass
+        use_archive()
         return item
 
 
@@ -184,7 +203,7 @@ def _search(items: list[dict], query: str) -> list[dict]:
 
 
 def _status(output: dict | None) -> str:
-    if not output or output['source'] != 'rollout':
+    if not output or output['source'] not in ('rollout', 'archive'):
         return 'unknown'
     text = output['text']
     match = _EXIT.search(text)
@@ -252,7 +271,8 @@ def _candidates(events, turns, current_turn, query, action):
             continue
         if lookup:
             skip.update((item['id'], item['paired_id']))
-    items = [item for key, item in events.items() if key not in skip and item['source'] == 'rollout']
+    items = [item for key, item in events.items()
+             if key not in skip and item['source'] in ('rollout', 'archive')]
     # A live user prompt can already be in the rollout when the hook fires.
     # Keep earlier occurrences of the same text. A keyword search can still
     # find a task description once work has been recorded after it.
@@ -411,11 +431,13 @@ def _query(db, sources, action, args, cursor, limit, *, current_turn=None, index
             page['result'] = _preview(events[item['paired_id']])
         return page
     items = list(events.values())
-    unavailable = sum(item['source'] != 'rollout' for item in items)
+    unavailable = sum(item['source'] not in ('rollout', 'archive') for item in items)
+    archived = sum(item['source'] == 'archive' for item in items)
     if action == 'stats':
         return dict(events=len(items), session_id=sources.session, unavailable=unavailable, coverage=coverage,
                     truncated=sum(item['integrity'] == 'truncated' for item in items),
-                    unpaired=sum(item['kind'].startswith('tool_') and not item['paired_id'] for item in items))
+                    unpaired=sum(item['kind'].startswith('tool_') and not item['paired_id'] for item in items),
+                    archived=archived)
     query = ''
     if action in ('search', 'ask'):
         query = ' '.join(args)
@@ -467,7 +489,7 @@ def _collect(session, root, cwd, action, args, cursor, limit, selected, *,
                         db = stack.enter_context(closing(sqlite3.connect(':memory:')))
                     else:
                         db = stack.enter_context(readonly(path))
-                result = _query(db, Sources(stack, sid), action, args, cursor, limit,
+                result = _query(db, Sources(stack, sid, root), action, args, cursor, limit,
                                 current_turn=current_turn if local else None,
                                 indexed_messages=indexed_messages if local else None)
             if action in ('show', 'stats'):

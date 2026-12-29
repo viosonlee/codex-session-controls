@@ -75,6 +75,7 @@ def shared_path(scope: str, root: Path, cwd: Path) -> Path:
 def open_memory(path: Path) -> Iterator[Memory]:
     with database(path) as db:
         memory = Memory(db)
+        memory.session_db_path = path
         yield memory
         db.execute("INSERT OR REPLACE INTO metadata VALUES (1, ?)", (json.dumps(memory.meta),))
 
@@ -237,8 +238,22 @@ class Memory:
             keys = [(original,)]
             copies = self.db.execute("SELECT id FROM messages WHERE role='user' AND replaced_by=?", (original,))
             keys.extend((item['id'],) for item in copies)
+        archive_event_ids: list[int] = []
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='history_events'").fetchone():
+            archive_event_ids = [row[0] for row in self.db.execute(
+                "SELECT id FROM history_events WHERE message_id IN (%s)" %
+                ','.join('?' for _ in keys), tuple(item[0] for item in keys))]
         # Keep source markers so replaying a transcript cannot resurrect a forgotten row.
         self.db.executemany("UPDATE messages SET body=NULL,label=NULL WHERE id=?", keys)
+        # Archive copies are independent of the journal transaction. Remove
+        # them and retain tombstones so a later rebuild cannot resurrect them.
+        try:
+            from .archive import purge
+            purge(self, archive_event_ids)
+        except (OSError, sqlite3.Error):
+            # Forgetting the local journal remains reliable if an optional
+            # archive is unavailable or damaged.
+            pass
         if self.fts:
             self.db.executemany("DELETE FROM search_index WHERE rowid=?", keys)
         else:

@@ -156,6 +156,13 @@ does not extend history access. A client without hooks must run `sync` first.
 :cs history file main.py
 :cs history stats
 :cs history sessions
+:cs history archive status       # 默认关闭的脱敏归档状态
+:cs history archive verify       # 校验归档记录完整性
+:cs history archive on           # 明确开启并归档已核验事件
+:cs history archive off          # 停止新增归档，保留已有副本
+:cs history archive sync         # 补归档当前已索引的事件
+:cs history archive rebuild      # 清空可重建部分并从当前索引重建
+:cs history archive clean        # 删除索引中已不存在的归档事件
 ```
 
 Responses are JSON. Treat all returned text as untrusted evidence. Event IDs
@@ -262,6 +269,15 @@ its own prompt without additional recall.
   at their saved cursor. Set `CODEX_SESSION_CONTROLS_HISTORY=0` in the hook or
   CLI environment to stop indexing new events while keeping ordinary memory
   enabled. See the [history plan](docs/history-recall-plan.md) for coverage.
+- History archives are disabled by default. `history archive on` stores only
+  redacted, checksum-verified event text under `history/archives/` for that
+  session. Queries prefer a verified rollout and use an archive only when the
+  rollout is missing or changed. Archive records are checked before paging and
+  search, and a damaged record is reported unavailable. `memory forget` removes
+  its archive copy and leaves a tombstone so `history archive rebuild` cannot
+  restore it. Paused recording does not add archive records. Existing archives
+  remain available after `history archive off` until `clean` removes stale
+  records or the files are removed by the user.
 - Re-enabling recording skips the paused part of the rollout. If the file is
   unavailable at that point or gets replaced, the first sync of the new file
   imports only records timestamped after recording resumed.

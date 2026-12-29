@@ -53,6 +53,13 @@ class HandoffPolicy:
     def turn_cutoff(self) -> int:
         return max(1, self.turn_threshold - self.reserve_turns)
 
+
+@dataclass
+class ArchivePolicy:
+    """Optional, redacted copies of verified history events."""
+
+    enabled: bool = False
+
 @dataclass
 class Rule:
     id: int
@@ -67,6 +74,7 @@ class SessionState:
     updated_at: str = ""
     compression: Compression = field(default_factory=Compression)
     handoff: HandoffPolicy = field(default_factory=HandoffPolicy)
+    archive: ArchivePolicy = field(default_factory=ArchivePolicy)
     recall: bool = True
     rules: list[Rule] = field(default_factory=list)
     recall_mode: str = "auto"
@@ -177,6 +185,10 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
         reserve_turns=_nonnegative_int(handoff_raw.get("reserve_turns"), DEFAULT_HANDOFF_RESERVE_TURNS),
         max_attempts=_positive_int(handoff_raw.get("max_attempts"), DEFAULT_HANDOFF_MAX_ATTEMPTS),
     )
+    archive_raw = raw.get("archive")
+    if not isinstance(archive_raw, dict):
+        archive_raw = {}
+    archive = ArchivePolicy(enabled=_bool(archive_raw.get("enabled"), False))
     rules: list[Rule] = []
     raw_rules = raw.get("rules", [])
     if isinstance(raw_rules, list):
@@ -198,6 +210,7 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
         updated_at=str(raw.get("updated_at") or utc_now()),
         compression=compression,
         handoff=handoff,
+        archive=archive,
         recall=bool(raw.get("recall", True)),
         rules=rules,
         recall_mode=raw.get("recall_mode") if raw.get("recall_mode") in ("auto", "passive", "deep") else "auto",
@@ -208,7 +221,7 @@ def load_defaults(root: Path | None = None) -> dict[str, Any]:
     state = _normalize(_read_json(defaults_path(root)) or _default_dict(), "defaults")
     return {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
             "recall_mode": state.recall_mode, "scope": state.scope,
-            "handoff": asdict(state.handoff), "rules": []}
+            "handoff": asdict(state.handoff), "archive": asdict(state.archive), "rules": []}
 
 def load_state(session_id: str, root: Path | None = None) -> SessionState:
     path = session_path(session_id, root)
@@ -265,6 +278,6 @@ def save_defaults(change: Callable[[dict[str, Any]], None], root: Path | None = 
         state = _normalize(base, "defaults")
         result = {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
                   "recall_mode": state.recall_mode, "scope": state.scope,
-                  "handoff": asdict(state.handoff), "rules": []}
+                  "handoff": asdict(state.handoff), "archive": asdict(state.archive), "rules": []}
         _atomic_write(defaults_path(root), result)
         return result

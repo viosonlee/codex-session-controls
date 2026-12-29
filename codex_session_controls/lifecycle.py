@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from . import history_query
+from .archive import archive_sync
 from .memory import Memory, journal, open_memory, record, shared_path
 from .state import SessionState, load_state, locked_file, save_state, session_path, utc_now
 from .transcript import sync, sync_usage
@@ -254,7 +255,10 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
         if event.get('cwd'):
             memory.meta['cwd'] = str(event.get('cwd'))
         transcript_path = event.get('transcript_path')
+        memory.meta['archive_enabled'] = bool(state.archive.enabled) and not paused
         sync(memory, transcript_path, sid, paused=paused)
+        if memory.meta['archive_enabled']:
+            archive_sync(memory, root, sid)
         previous = memory.meta.pop('injected', {})
         if paused:
             memory.meta.pop('restore', None)

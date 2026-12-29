@@ -12,7 +12,7 @@ from typing import BinaryIO, Iterator
 
 from .history import History, Record
 from .memory import Memory, journal
-from .state import codex_home
+from .state import codex_home, load_state
 
 
 def find_rollout(session_id: str) -> Path | None:
@@ -265,6 +265,13 @@ def sync_usage(memory: Memory, path: str | Path | None) -> None:
 def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bool = False) -> None:
     if not path or not Path(path).is_file():
         return
+    db_path = getattr(memory, 'session_db_path', None)
+    if db_path is not None:
+        try:
+            memory.meta['archive_enabled'] = bool(load_state(
+                session_id, db_path.parent.parent).archive.enabled) and not paused
+        except (OSError, ValueError, TypeError):
+            pass
     with Path(path).open('rb') as stream:
         stat = os.fstat(stream.fileno())
         identity = f'{stat.st_dev}:{stat.st_ino}'
@@ -369,3 +376,6 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
         cursor['guard'] = _guard(stream, cursor['offset'])
         cursor['guard_offset'] = cursor['offset']
         memory.meta['cursor'] = cursor
+        if memory.meta.get('archive_enabled') and getattr(memory, 'session_db_path', None):
+            from .archive import archive_sync
+            archive_sync(memory, memory.session_db_path.parent.parent, session_id)

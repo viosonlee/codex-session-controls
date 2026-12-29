@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import re
+import json
 import shlex
 from pathlib import Path
 from . import memory_commands
@@ -11,6 +12,7 @@ from .handoff import (clear_handoff_error, handoff_error_message, read_handoff,
 from .memory import Memory, journal
 
 from .state import (
+    ArchivePolicy,
     DEFAULT_RULE_LIMIT,
     Compression,
     HandoffPolicy,
@@ -128,6 +130,7 @@ def format_status(state: SessionState, *, prefix: str = "") -> str:
         f"{prefix}session: {state.session_id}",
         f"{prefix}snapshots: {_format_compression(state.compression)} (Codex controls compaction)",
         f"{prefix}recall: {state.recall_mode if state.recall else 'off'}; scope: {state.scope}",
+        f"{prefix}archive: {'on' if state.archive.enabled else 'off'}",
         f"{prefix}handoff: {'on' if state.handoff.enabled else 'off'}; token threshold: {state.handoff.token_threshold}; turn threshold: {state.handoff.turn_threshold}",
         f"{prefix}handoff reserve: {state.handoff.reserve_tokens} tokens; {state.handoff.reserve_turns} turns",
         f"{prefix}rules: {len(state.rules)}/{DEFAULT_RULE_LIMIT}",
@@ -143,7 +146,8 @@ def _format_defaults(root: Path | None) -> str:
     handoff = HandoffPolicy(**raw.get("handoff", {}))
     return (f"defaults: snapshots {_format_compression(compression)}; recall "
             f"{raw['recall_mode'] if raw['recall'] else 'off'}; handoff "
-            f"{'on' if handoff.enabled else 'off'} ({handoff.token_threshold} tokens/{handoff.turn_threshold} turns)")
+            f"{'on' if handoff.enabled else 'off'} ({handoff.token_threshold} tokens/{handoff.turn_threshold} turns); archive "
+            f"{'on' if raw.get('archive', {}).get('enabled') else 'off'}")
 
 
 def _reset_state(state: SessionState, root: Path | None) -> None:
@@ -154,6 +158,7 @@ def _reset_state(state: SessionState, root: Path | None) -> None:
     state.scope = 'session'
     state.rules = []
     state.handoff = HandoffPolicy(**raw.get('handoff', {}))
+    state.archive = ArchivePolicy(**raw.get('archive', {}))
 
 
 def _rule_command(state: SessionState, tokens: list[str]) -> str:
@@ -205,7 +210,8 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
         return _format_defaults(root)
     if tokens[0].lower() == "reset":
         save_defaults(lambda value: value.update(compression=asdict(Compression()), recall=True,
-                                                recall_mode='auto', handoff=asdict(HandoffPolicy())), root)
+                                                recall_mode='auto', handoff=asdict(HandoffPolicy()),
+                                                archive=asdict(ArchivePolicy())), root)
         return "defaults reset"
     def change(value: dict) -> None:
         if tokens[0] == 'recall':
@@ -216,6 +222,48 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
             value['compression'] = asdict(_policy_from_tokens(policy, current))
     save_defaults(change, root)
     return f"defaults updated: {_format_defaults(root)}"
+
+
+def _archive_command(session_id: str, tokens: list[str], root: Path, *,
+                     transcript_path: str | None = None) -> str:
+    """Manage the explicitly enabled redacted history archive."""
+    from .archive import archive_sync, clean, status
+    action = tokens[0].lower() if tokens else 'status'
+    if len(tokens) != 1 or action not in {'status', 'verify', 'on', 'off', 'sync', 'rebuild', 'clean'}:
+        raise CommandError('usage: history archive status|verify|on|off|sync|rebuild|clean')
+    with locked_file(session_path(session_id, root)), journal(session_id, root) as memory:
+        state = load_state(session_id, root)
+        if action == 'on':
+            memory.meta['archive_enabled'] = True
+            copied = archive_sync(memory, root, session_id)
+            state.archive.enabled = True
+            save_state(state, root)
+            result = status(root, session_id)
+            result.update(action='on', copied=copied)
+            return json.dumps(result, ensure_ascii=False)
+        if action == 'off':
+            state.archive.enabled = False
+            save_state(state, root)
+            memory.meta['archive_enabled'] = False
+            result = status(root, session_id)
+            result.update(action='off')
+            return json.dumps(result, ensure_ascii=False)
+        enabled = bool(state.archive.enabled)
+        memory.meta['archive_enabled'] = enabled
+        if action in {'sync', 'rebuild'}:
+            if not enabled:
+                raise CommandError('history archive is disabled; use history archive on first')
+            copied = archive_sync(memory, root, session_id, rebuild=action == 'rebuild')
+            result = status(root, session_id)
+            result.update(action=action, copied=copied)
+            return json.dumps(result, ensure_ascii=False)
+        if action == 'clean':
+            result = clean(memory, root, session_id)
+            result.update(action='clean', **status(root, session_id))
+            return json.dumps(result, ensure_ascii=False)
+        result = status(root, session_id)
+        result.update(enabled=enabled, action=action)
+        return json.dumps(result, ensure_ascii=False)
 
 
 def _recall_settings(args: list[str]) -> dict:
@@ -344,6 +392,7 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs handoff status|config|on|off|now|show|reset",
             ":cs history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
             ":cs history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE",
+            ":cs history archive status|verify|on|off|sync|rebuild|clean",
             ":cs history show SESSION#ID | search TEXT --session SESSION",
             ":cs memory list | search TEXT | show ID | set KEY TEXT | forget ID",
             ":cs scope session|project|global — select the notes store",
@@ -358,6 +407,9 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
         from .history_query import run
         from .history_access import change
         history_root = root or session_controls_home()
+        if len(tokens) > 1 and tokens[1].lower() == 'archive':
+            return _archive_command(session_id, tokens[2:], history_root,
+                                    transcript_path=transcript_path)
         if len(tokens) > 1 and tokens[1] in ('grant', 'revoke'):
             return change(session_id, tokens[1:], history_root, cwd or Path.cwd())
         return run(session_id, tokens[1:], history_root, cwd or Path.cwd())

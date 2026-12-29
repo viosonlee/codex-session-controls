@@ -190,7 +190,7 @@ class AccessTests(unittest.TestCase):
 
     def test_scope_project_rechecks_both_sides_and_global_does_not_delegate(self):
         other = self.root / 'other'
-        other.mkdir()
+        (other / '.git').mkdir(parents=True)
         self.history('C', 'grant A --scope project')
         self.assertEqual(self.history('C', 'show A#1')['text'], 'goal_A commonterm')
         with self.assertRaisesRegex(ValueError, 'access denied'):
