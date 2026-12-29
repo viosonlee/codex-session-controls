@@ -1,13 +1,17 @@
 """Read complete new JSONL records from the Codex rollout, when available."""
 from __future__ import annotations
 
+from datetime import datetime
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+from time import time
 from typing import BinaryIO, Iterator
 
-from .memory import Memory
+from .history import History, Record
+from .memory import Memory, journal
 from .state import codex_home
 
 
@@ -16,9 +20,35 @@ def find_rollout(session_id: str) -> Path | None:
     return logs[0] if len(logs) == 1 else None
 
 
+def resume_recording(session_id: str, root: Path, path: str | None) -> None:
+    # A paused turn may be interrupted before Stop advances the cursor. Do this
+    # while the policy is still locked and before publishing the enabled state.
+    with journal(session_id, root) as memory:
+        rollout = path or memory.meta.get('cursor', {}).get('path') or find_rollout(session_id)
+        # The byte offset applies only to this file. A replacement rollout must
+        # also exclude pre-resume history even when it copies the entire session.
+        memory.meta['resumed_at'] = time()
+        memory.meta.pop('injected', None)
+        memory.meta.pop('restore', None)
+        memory.meta.pop('compacting', None)
+        if rollout and Path(rollout).is_file():
+            sync(memory, rollout, session_id, paused=True)
+        else:
+            memory.meta.pop('cursor', None)
+
+
+def _after_resume(timestamp: str | None, resumed_at: float) -> bool:
+    if not isinstance(timestamp, str):
+        return False
+    try:
+        return datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() > resumed_at
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
 def _message(payload: dict) -> tuple[str, str] | None:
     kind = payload.get('type')
-    if payload.get('phase') == 'commentary':
+    if payload.get('phase') in ('analysis', 'reasoning'):
         return None
     if kind in ('user_message', 'agent_message'):
         role = 'user' if kind == 'user_message' else 'assistant'
@@ -34,6 +64,8 @@ def _message(payload: dict) -> tuple[str, str] | None:
         return None
     if not isinstance(body, str) or not body.strip():
         return None
+    if payload.get('phase') == 'commentary':
+        return ('commentary', body) if role == 'assistant' else None
     if role == 'user' and (body.lstrip().startswith(('<environment_context>', '<turn_aborted>', '<permissions instructions>',
                                                      '# AGENTS.md instructions', '<skill>', '<user_instructions>'))
                            or re.match(r'^\s*[:/!](cs|vcc)(?:\s|$)', body, re.I)):
@@ -41,35 +73,103 @@ def _message(payload: dict) -> tuple[str, str] | None:
     return role, body
 
 
-def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[tuple[int, dict]]:
+def _guard(stream: BinaryIO, offset: int) -> str:
+    """Detect common in-place rewrites without re-reading the full prefix on append."""
+    stream.seek(0)
+    head = stream.read(min(offset, 4096))
+    stream.seek(max(len(head), offset - 4096))
+    return sha256(head + stream.read(offset - stream.tell())).hexdigest()
+
+
+def _extend_prefix(prefix: str, checksum: str) -> str:
+    # Hash a fixed-size pair, independent of the boundaries between syncs.
+    return sha256(bytes.fromhex(prefix + checksum)).hexdigest()
+
+
+def _verified_copy(stream: BinaryIO, offset: int, expected: str | None) -> bool:
+    """Only a replacement needs a full replay to verify the old byte range."""
+    if not expected:
+        return False
+    stream.seek(0)
+    prefix = ''
+    while stream.tell() < offset:
+        line = stream.readline(offset - stream.tell())
+        if not line.endswith(b'\n'):
+            return False
+        prefix = _extend_prefix(prefix, sha256(line).hexdigest())
+    return prefix == expected
+
+
+def _cursor(memory: Memory, stream: BinaryIO, path: Path, size: int, identity: str) -> dict:
+    previous = memory.meta.get('cursor')
+    cursor = previous.copy() if isinstance(previous, dict) else {}
+    offset = cursor.setdefault('offset', 0)
+    # Older writers can move the journal cursor while preserving extra keys.
+    # Never apply a checksum or a history generation to a different boundary.
+    if cursor.get('guard_offset') != offset:
+        cursor.pop('guard', None)
+        cursor.pop('prefix', None)
+        cursor.pop('history_generation', None)
+        if offset:
+            cursor['history_start'] = offset
+    changed = offset > size or ('guard' in cursor and cursor['guard'] != _guard(stream, offset))
+    if not changed and cursor.get('file') != identity and _verified_copy(stream, offset, cursor.get('prefix')):
+        cursor['file'] = identity
+    if changed or cursor.get('file') != identity:
+        unknown_prefix = cursor.get('history_start')
+        cursor = {'file': identity, 'offset': 0, 'turn': ''}
+        if unknown_prefix:
+            # The original collection gap cannot be located in a different file.
+            cursor['history_start'] = size
+        if memory.meta.get('resumed_at'):
+            # A partial record present now may finish on a later sync.
+            cursor['resume_limit'] = size
+    cursor['path'] = str(path.absolute())
+    return cursor
+
+
+def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[Record]:
     # A legacy or paused cursor may be past the first session_meta. Only that
     # header identifies this file. Forks can contain additional parent headers.
     start = cursor['offset']
-    if start and not cursor.get('seen_meta'):
-        current = stream.tell()
+    if start and 'seen_meta' not in cursor:
         stream.seek(0)
-        for line in stream:
+        # The first header can start before the pause boundary and finish
+        # afterwards. Check its owner even though that line won't be indexed.
+        while stream.tell() < start:
+            line = stream.readline()
+            if not line.endswith(b'\n'):
+                break
             try:
                 candidate = json.loads(line)
             except (ValueError, RecursionError):
                 continue
             payload = candidate.get('payload') if isinstance(candidate, dict) else None
-            if candidate.get('type') != 'session_meta' or not isinstance(payload, dict):
+            if not isinstance(payload, dict) or candidate.get('type') != 'session_meta':
                 continue
             if payload.get('id', session_id) != session_id:
                 raise ValueError('transcript session mismatch')
             cursor['seen_meta'] = True
             break
-        stream.seek(current)
-    if 'seen_meta' in cursor:
-        stream.seek(start)
+    stream.seek(start)
+    if start:
+        # Resume may have placed the cursor in the middle of a paused line.
+        stream.seek(start - 1)
+        if stream.read(1) != b'\n':
+            if not stream.readline().endswith(b'\n'):
+                return
+            cursor['offset'] = stream.tell()
     cursor.setdefault('seen_meta', False)
     for line in stream:
         if not line.endswith(b'\n'):
             break
         end = stream.tell()
         offset = end - len(line)
-        cursor['offset'] = max(start, end)
+        cursor['offset'] = end
+        checksum = sha256(line).hexdigest()
+        prefix = cursor.get('prefix')
+        if prefix is not None:
+            cursor['prefix'] = _extend_prefix(prefix, checksum)
         try:
             entry = json.loads(line)
         except (ValueError, RecursionError):
@@ -80,10 +180,7 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[tuple[
             if entry['payload'].get('id', session_id) != session_id:
                 raise ValueError('transcript session mismatch')
             cursor['seen_meta'] = True
-            if end < start:
-                stream.seek(start)
-        if offset >= start:
-            yield offset, entry
+        yield Record(offset, end, checksum, entry, prefix)
 
 
 def _update_usage(memory: Memory, info: dict | None) -> None:
@@ -130,28 +227,46 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
     with Path(path).open('rb') as stream:
         stat = os.fstat(stream.fileno())
         identity = f'{stat.st_dev}:{stat.st_ino}'
-        cursor = memory.meta.get('cursor', {})
-        if not isinstance(cursor, dict):
-            cursor = {}
-        cursor.setdefault('offset', 0)
-        if cursor.get('file') != identity or cursor['offset'] > stat.st_size:
-            cursor = {'file': identity, 'offset': 0, 'turn': ''}
-        cursor['path'] = str(Path(path).absolute())
+        cursor = _cursor(memory, stream, Path(path), stat.st_size, identity)
         if paused:
+            cursor.pop('history_generation', None)
+            cursor.pop('prefix', None)
             cursor['offset'] = stat.st_size
             cursor['turn'] = memory.meta.get('paused_turn', '')
+            if not cursor.get('seen_meta'):
+                cursor.pop('seen_meta', None)
+            cursor['guard'] = _guard(stream, cursor['offset'])
+            cursor['guard_offset'] = cursor['offset']
             memory.meta['cursor'] = cursor
             return
+        history = None
+        if os.environ.get('CODEX_SESSION_CONTROLS_HISTORY') != '0':
+            start = max(cursor.get('history_start', 0), cursor['offset'])
+            if not start:
+                cursor['prefix'] = ''
+            history = History(memory.db, cursor, session_id, start)
+
+        def save_message(record: Record, role: str, body: str, turn: str) -> None:
+            timestamp = record.entry.get('timestamp')
+            key = memory.add(role, body, turn, timestamp if isinstance(timestamp, str) else '',
+                             return_existing=history is not None)
+            if history and key is not None:
+                history.message(record, turn, role, body, key)
+
         pending = None
-        for offset, entry in _entries(stream, cursor, session_id):
+        for record in _entries(stream, cursor, session_id):
+            entry = record.entry
             timestamp = entry.get('timestamp')
+            if (record.offset < cursor.get('resume_limit', 0)
+                    and not _after_resume(timestamp, memory.meta['resumed_at'])):
+                continue
             payload = entry['payload']
             kind = payload.get('type')
             # Older rollouts put an unphased synthetic response immediately
             # before the compacted marker, sometimes across two sync calls.
             if pending and entry.get('type') != 'token_usage_record' and kind != 'token_count':
                 if entry.get('type') != 'compacted':
-                    memory.add(*pending)
+                    save_message(*pending)
                 pending = None
             if entry.get('type') == 'compacted':
                 memory.meta.pop('compacting', None)
@@ -162,6 +277,8 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
                 aborted_turn = payload.get('turn_id') or cursor.get('turn') or ''
                 memory.mark_turn_aborted(aborted_turn)
                 cursor['turn'] = ''
+                if history:
+                    history.attempt = cursor['history_attempt'] = record.end_offset
             if kind == 'task_complete':
                 memory.mark_turn_completed(payload.get('turn_id') or cursor.get('turn'))
                 cursor['turn'] = ''
@@ -172,24 +289,42 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
             metadata = entry.get('metadata')
             if isinstance(metadata, dict) and metadata.get('compaction_output'):
                 continue
-            message = _message(payload)
-            if not message:
-                continue
             # Keep a missing turn ID distinguishable from an exact ID. The
             # handoff policy can then disclose that the count is an estimate
             # over assistant messages instead of claiming exact turns.
-            turn = payload.get('turn_id') or cursor['turn'] or ''
-            values = (*message, turn, timestamp if isinstance(timestamp, str) else '')
+            turn = payload.get('turn_id') or cursor.get('turn') or ''
+            if turn and turn == memory.meta.get('paused_turn'):
+                continue
+            message = _message(payload)
+            if not message:
+                if history:
+                    history.tool(record, turn)
+                continue
+            if message[0] == 'commentary':
+                if history:
+                    history.message(record, turn, *message)
+                continue
+            values = (record, *message, turn)
             if (message[0] == 'assistant' and entry['type'] == 'response_item'
                     and payload.get('phase') != 'final_answer'):
                 pending = values
-                pending_offset = offset
             else:
-                memory.add(*values)
+                save_message(*values)
         if pending:
             if memory.meta.get('compacting'):
                 # Re-read the candidate with its marker instead of indexing a partial result.
-                cursor['offset'] = pending_offset
+                cursor['offset'] = pending[0].offset
+                cursor['prefix'] = pending[0].prefix_before
             else:
-                memory.add(*pending)
+                save_message(*pending)
+        if history:
+            history.finish(cursor['offset'])
+        else:
+            cursor.pop('history_generation', None)
+            cursor.pop('prefix', None)
+            cursor['history_start'] = stat.st_size
+        if cursor['offset'] >= cursor.get('resume_limit', 0):
+            cursor.pop('resume_limit', None)
+        cursor['guard'] = _guard(stream, cursor['offset'])
+        cursor['guard_offset'] = cursor['offset']
         memory.meta['cursor'] = cursor

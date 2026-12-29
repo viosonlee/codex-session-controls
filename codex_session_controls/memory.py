@@ -136,7 +136,8 @@ class Memory:
         if self.fts:
             db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(tokens)")
 
-    def add(self, role: str, body: str, turn: str = "", created: str = "", label: str = "") -> int | None:
+    def add(self, role: str, body: str, turn: str = "", created: str = "", label: str = "",
+            *, return_existing: bool = False) -> int | None:
         if not body.strip() or (turn and turn == self.meta.get('paused_turn')):
             return None
         source = _source(turn or 'missing-turn-id', role, body)
@@ -145,6 +146,11 @@ class Memory:
             (source, role, body, created or utc_now(), label, turn or None),
         )
         if not cursor.rowcount:
+            if return_existing:
+                # A hook may already have recorded this rollout message.
+                row = self.db.execute("""SELECT id FROM messages WHERE source=?
+                    AND body IS NOT NULL AND replaced_by IS NULL""", (source,)).fetchone()
+                return row['id'] if row else None
             return None
         key = cursor.lastrowid
         if self.fts:

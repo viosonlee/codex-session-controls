@@ -28,7 +28,7 @@ from .state import (
 )
 
 from .update import UpdateError, update_project
-from .transcript import find_rollout, sync
+from .transcript import find_rollout, resume_recording, sync
 
 COMMAND_RE = re.compile(r"^\s*(?::|/|!)(?:cs|vcc)(?:\s+(.*?))?\s*$", re.IGNORECASE)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -354,16 +354,21 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
     if action == "on":
         tokens = ["replies", *tokens[1:]]
         action = "replies"
-    if action in {"off", "native", "replies", "context", "hybrid"}:
+    if action in {"off", "native", "replies", "context", "hybrid", "reset"}:
         def change(state: SessionState) -> None:
-            state.compression = _policy_from_tokens(tokens, state.compression)
+            paused = state.compression.mode == "native"
+            if action == "reset":
+                _reset_state(state, root)
+            else:
+                state.compression = _policy_from_tokens(tokens, state.compression)
+            if paused and state.compression.mode != "native":
+                resume_recording(session_id, root or session_controls_home(), transcript_path)
         state = update_state(session_id, change, root)
+        if action == "reset":
+            return f"session reset\n{format_status(state)}"
         return f"snapshot policy: {_format_compression(state.compression)}"
     if action == "status":
         return format_status(load_state(session_id, root), prefix="")
-    if action == "reset":
-        state = update_state(session_id, lambda current: _reset_state(current, root), root)
-        return f"session reset\n{format_status(state)}"
     if action == 'scope':
         if len(tokens) != 2 or tokens[1] not in ('session', 'project', 'global'):
             raise CommandError('usage: scope session|project|global')

@@ -125,6 +125,12 @@ python3 -m codex_session_controls.cli benchmark
   sync reads existing messages in the session. Subsequent calls read complete
   new JSONL lines. Token thresholds use the latest reported usage and context
   window. With missing usage information, reply and lifecycle events still work.
+- Sync also indexes rollout locations for messages, progress, tool calls and
+  results in the session database. The index stores identifiers, file offsets
+  and checksums without copying tool input or output. Existing sessions start
+  at their saved cursor. Set `CODEX_SESSION_CONTROLS_HISTORY=0` in the hook or
+  CLI environment to stop indexing new events while keeping ordinary memory
+  enabled. See the [history plan](docs/history-recall-plan.md) for coverage.
 - Project and global scopes share explicitly saved notes only. Select the same
   scope in each session. Project identity uses the nearest Git working tree or
   the working directory. Setting the same key supersedes the old note. Ordinary
