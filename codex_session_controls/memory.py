@@ -179,7 +179,9 @@ class Memory:
             *, return_existing: bool = False) -> int | None:
         if not body.strip() or (turn and turn == self.meta.get('paused_turn')):
             return None
-        source = _source(turn or 'missing-turn-id', role, body)
+        # A note is an explicit revision. Only replayable messages need a
+        # unique source marker, including after they have been forgotten.
+        source = None if role == 'note' else _source(turn or 'missing-turn-id', role, body)
         cursor = self.db.execute(
             "INSERT OR IGNORE INTO messages(source,role,body,created,label,turn_id) VALUES (?,?,?,?,?,?)",
             (source, role, body, created or utc_now(), label, turn or None),

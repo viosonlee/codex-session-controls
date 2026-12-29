@@ -368,6 +368,29 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.command('memory show 2')
 
+    def test_different_note_keys_can_share_one_body_in_every_scope(self):
+        for scope in ('session', 'project', 'global'):
+            with self.subTest(scope=scope):
+                self.command('scope ' + scope)
+                self.command('memory set primary SQLite')
+                self.command('memory set backup SQLite')
+                found = self.command('memory search SQLite')
+                self.assertIn('primary SQLite', found)
+                self.assertIn('backup SQLite', found)
+                self.command('memory forget 1')
+                self.assertIn('backup SQLite', self.command('memory list'))
+                self.assertNotIn('primary', self.command('memory list'))
+
+    def test_setting_note_to_previous_value_keeps_the_revision_chain(self):
+        self.command('memory set db SQLite')
+        self.command('memory set db PostgreSQL')
+        self.assertIn('saved #3', self.command('memory set db SQLite'))
+        self.assertIn('replaced by #2', self.command('memory show 1'))
+        self.assertIn('replaced by #3', self.command('memory show 2'))
+        self.assertIn('(active)', self.command('memory show 3'))
+        self.assertEqual(self.command('memory list'), '#3 note db SQLite')
+        self.assertEqual(self.command('memory search PostgreSQL'), 'no matches')
+
     def test_project_notes_are_explicit_and_scoped(self):
         (self.root / '.git').mkdir()
         (self.root / 'elsewhere' / '.git').mkdir(parents=True)
