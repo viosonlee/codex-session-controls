@@ -1,7 +1,7 @@
 """Parse and execute the zero-model-cost `:cs` command."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import re
 import json
 import shlex
@@ -30,7 +30,7 @@ from .state import (
 )
 
 from .update import UpdateError, update_project
-from .transcript import find_rollout, resume_recording, sync
+from .transcript import find_rollout, resume_recording, sync, sync_usage
 
 COMMAND_RE = re.compile(r"^\s*[:/!]cs(?=\s|$)", re.IGNORECASE)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -135,6 +135,8 @@ def format_status(state: SessionState, *, prefix: str = "") -> str:
         f"{prefix}handoff reserve: {state.handoff.reserve_tokens} tokens; {state.handoff.reserve_turns} turns",
         f"{prefix}rules: {len(state.rules)}/{DEFAULT_RULE_LIMIT}",
     ]
+    if error := state.handoff.reserve_error():
+        lines.append(f"{prefix}handoff config error: {error}")
     for rule in state.rules:
         lines.append(f"{prefix}  {rule.id}. {rule.text}")
     return "\n".join(lines)
@@ -263,6 +265,13 @@ def _recall_settings(args: list[str]) -> dict:
 def _handoff_status(state: SessionState, memory: Memory) -> str:
     meta = memory.meta
     stats = memory.handoff_turn_stats()
+    error = state.handoff.reserve_error()
+    used = meta.get('last_total_tokens')
+    token_cutoff = state.handoff.token_cutoff(meta.get('last_context_window')) if not error else None
+    turn_cutoff = state.handoff.turn_cutoff if not error else None
+    remaining = max(0, token_cutoff - used) if token_cutoff and isinstance(used, int) else 'unknown'
+    if 'handoff_pending_tokens' in meta:
+        remaining = 0
     output = meta.get('handoff_output_path') if meta.get('handoff_state') == 'delivered' else None
     lines = [
         f"handoff: {'on' if state.handoff.enabled else 'off'}",
@@ -272,17 +281,26 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"reserve turns: {state.handoff.reserve_turns}",
         f"max attempts: {state.handoff.max_attempts}",
         f"state: {meta.get('handoff_state', 'idle')}",
-        f"epoch turns: {stats.epoch_turns} / {state.handoff.turn_cutoff} ({stats.quality})",
-        f"turns remaining: {max(0, state.handoff.turn_cutoff - stats.epoch_turns)}",
+        f"epoch turns: {stats.epoch_turns} / {turn_cutoff or 'invalid'} ({stats.quality})",
+        f"turns remaining: {max(0, turn_cutoff - stats.epoch_turns) if turn_cutoff else 'unknown'}",
         f"session turns: {stats.total_turns} ({stats.quality})",
-        f"tokens used: {meta.get('last_total_tokens') if isinstance(meta.get('last_total_tokens'), int) else 'unknown'}",
-        f"token cutoff: {state.handoff.token_cutoff(meta.get('last_context_window'))}",
-        f"tokens remaining: {max(0, state.handoff.token_cutoff(meta.get('last_context_window')) - meta.get('last_total_tokens', 0)) if isinstance(meta.get('last_total_tokens'), int) else 'unknown'}",
+        f"tokens used: {used if isinstance(used, int) else 'unknown'}",
+        f"token cutoff: {token_cutoff or 'invalid'}",
+        f"tokens remaining: {remaining}",
         f"epoch: {meta.get('handoff_epoch', 0)}; baseline turn: {stats.baseline}",
         f"attempts: {meta.get('handoff_attempts', 0)}",
         f"trigger: {meta.get('handoff_trigger') or 'none'}",
         f"output: {output or 'none'}",
+        f"pending tokens: {meta.get('handoff_pending_tokens', 'none')}",
+        f"last hook: {meta.get('last_event', 'none')} {meta.get('last_event_at', '')}".rstrip(),
     ]
+    if not output:
+        if meta.get('handoff_draft_path'):
+            lines.append(f"draft: {meta['handoff_draft_path']} ({meta['handoff_draft_event']} {meta['handoff_draft_at']})")
+        if meta.get('handoff_draft_error'):
+            lines.append("draft: draft_save_failed")
+    if error:
+        lines.append(f"config error: {error}")
     if meta.get('handoff_state') in {'manual_required', 'failed'}:
         code = meta.get('handoff_error_code')
         error = handoff_error_message(code, meta.get('handoff_error_section'), include_code=True)
@@ -305,8 +323,14 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                 raise CommandError(f'unknown handoff setting: {name}')
             minimum = 0 if name.startswith('reserve-') else 1
             updated[names[name]] = _integer(raw, name, minimum)
-        state = update_state(session_id, lambda current: [setattr(current.handoff, key, value)
-                                                          for key, value in updated.items()], root)
+
+        def configure(current: SessionState) -> None:
+            policy = replace(current.handoff, **updated)
+            if error := policy.reserve_error():
+                raise CommandError(error)
+            current.handoff = policy
+
+        state = update_state(session_id, configure, root)
         with journal(session_id, root) as memory:
             return _handoff_status(state, memory)
     if len(tokens) != 1 or action not in {'status', 'on', 'off', 'now', 'show', 'reset'}:
@@ -316,9 +340,20 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
     with locked_file(session_path(session_id, root)), journal(session_id, root) as memory:
         state = load_state(session_id, root)
         meta = memory.meta
+        if action == 'on' and (error := state.handoff.reserve_error()):
+            raise CommandError(error)
         if action in {'on', 'now', 'reset'}:
             clear_handoff_error(meta)
+        if action in {'on', 'off', 'now', 'reset'}:
+            for key in ('handoff_pending_tokens', 'handoff_draft_path', 'handoff_draft_at',
+                        'handoff_draft_event', 'handoff_draft_error', 'handoff_draft_for_threshold'):
+                meta.pop(key, None)
         if action in {'on', 'off'}:
+            if action == 'on':
+                # Catch up to the enable boundary without latching earlier peaks.
+                rollout = transcript_path or meta.get('cursor', {}).get('path') or find_rollout(session_id)
+                sync_usage(memory, rollout, session_id=session_id)
+                meta.pop('handoff_trigger', None)
             state.handoff.enabled = action == 'on'
             save_state(state, root)
             if action == 'on':
@@ -337,16 +372,21 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                         'handoff_completed_at', 'handoff_output_path',
                         'handoff_baseline_message_id', 'handoff_baseline_turn', 'handoff_material'):
                 meta.pop(key, None)
+            used = meta.get('last_total_tokens')
+            cutoff = state.handoff.token_cutoff(meta.get('last_context_window'))
             meta.update(handoff_state='idle', handoff_epoch=int(meta['handoff_epoch']) + 1,
                         handoff_epoch_started_at=utc_now(), handoff_turn_baseline=total,
-                        handoff_attempts=0, handoff_token_rearm_pending=state.handoff.enabled)
+                        handoff_attempts=0, handoff_token_rearm_pending=(
+                            state.handoff.enabled and isinstance(used, int) and used >= cutoff))
         elif action == 'show':
             saved = read_handoff(root, session_id, meta)
             if saved:
                 return saved
-            material = memory.frozen_handoff_material(session_id)
+            # Idle and armed cycles have no frozen request of their own yet.
+            frozen = meta['handoff_state'] not in {'idle', 'armed'}
+            material = memory.frozen_handoff_material(session_id) if frozen else None
             if material is None:
-                material = memory.handoff_material(meta.get('handoff_snapshot_id'), state, root,
+                material = memory.handoff_material(meta.get('handoff_snapshot_id') if frozen else None, state, root,
                                                    cwd=cwd or Path.cwd())
             if ('reset_after_message_id' in material and not material['goal']
                     and not material['progress']):
@@ -430,7 +470,8 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             else:
                 state.compression = _policy_from_tokens(tokens, state.compression)
             if paused and state.compression.mode != "native":
-                resume_recording(session_id, root or session_controls_home(), transcript_path)
+                resume_recording(session_id, root or session_controls_home(), transcript_path,
+                                 handoff=state.handoff)
         state = update_state(session_id, change, root)
         if action == "reset":
             return f"session reset\n{format_status(state)}"

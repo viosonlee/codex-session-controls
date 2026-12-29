@@ -43,6 +43,16 @@ class HandoffPolicy:
     reserve_turns: int = DEFAULT_HANDOFF_RESERVE_TURNS
     max_attempts: int = DEFAULT_HANDOFF_MAX_ATTEMPTS
 
+    def reserve_error(self) -> str | None:
+        errors = []
+        if self.reserve_turns >= self.turn_threshold:
+            errors.append('reserve-turns must be less than turn')
+        if self.reserve_tokens >= self.token_threshold:
+            errors.append('reserve-tokens must be less than token')
+        if errors:
+            return ', '.join(errors) + '. Correct with :cs handoff config before :cs handoff on'
+        return None
+
     def token_cutoff(self, window: int | None) -> int:
         limit = self.token_threshold
         if isinstance(window, int) and window > 0:
@@ -115,6 +125,16 @@ def _safe_session_id(session_id: str) -> str:
 def session_path(session_id: str, root: Path | None = None) -> Path:
     return (root or session_controls_home()) / "sessions" / f"{_safe_session_id(session_id)}.json"
 
+
+def record_hook_failure(session_id: str, root: Path, event: str, category: str) -> None:
+    path = root / 'diagnostics' / session_path(session_id, root).name
+    _atomic_write(path, dict(event=event, category=category, at=utc_now()))
+
+
+def last_hook_failure(session_id: str, root: Path) -> dict | None:
+    return _read_json(root / 'diagnostics' / session_path(session_id, root).name)
+
+
 def defaults_path(root: Path | None = None) -> Path:
     return (root or session_controls_home()) / "defaults.json"
 
@@ -185,6 +205,10 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
         reserve_turns=_nonnegative_int(handoff_raw.get("reserve_turns"), DEFAULT_HANDOFF_RESERVE_TURNS),
         max_attempts=_positive_int(handoff_raw.get("max_attempts"), DEFAULT_HANDOFF_MAX_ATTEMPTS),
     )
+    # An older writer could save reserves that made the first Stop trigger.
+    # Preserve the values for inspection and correction without arming them.
+    if handoff.reserve_error():
+        handoff.enabled = False
     archive_raw = raw.get("archive")
     if not isinstance(archive_raw, dict):
         archive_raw = {}

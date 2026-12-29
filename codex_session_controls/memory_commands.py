@@ -6,7 +6,7 @@ from pathlib import Path
 from .install import registered
 from .lifecycle import EVENTS
 from .memory import Memory, excerpt, journal, open_memory, shared_path
-from .state import SessionState
+from .state import SessionState, last_hook_failure
 
 
 def _id(args: list[str]) -> int:
@@ -81,8 +81,15 @@ def run(state: SessionState, tokens: list[str], root: Path, cwd: Path) -> str:
         if action == 'doctor':
             active = registered()
             missing = ', '.join(name for name in EVENTS if name not in active) or 'none'
+            times = memory.meta.get('hook_times', {})
+            observed = ', '.join(f"{name} {times[name]}" for name in EVENTS if name in times)
+            failure = last_hook_failure(state.session_id, root)
+            detail = ('{event} {category} {at}'.format(**failure) if failure and
+                      all(k in failure for k in ('event', 'category', 'at')) else 'none')
             return '\n'.join([f'missing hooks: {missing}', 'Review trust with /hooks in Codex.',
                               f"last event: {memory.meta.get('last_event', 'none')}",
+                              f"last successful hooks: {observed or 'none'}",
+                              f"last hook failure: {detail}",
                               f"transcript: {'seen' if 'cursor' in memory.meta else 'unavailable'}",
                               f"index: {'FTS5' if memory.fts else 'scan'}", f'state: {root}'])
         messages = db.execute('SELECT count(*) FROM messages WHERE body IS NOT NULL').fetchone()[0]

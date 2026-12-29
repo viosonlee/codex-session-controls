@@ -840,6 +840,60 @@ class HandoffTests(unittest.TestCase):
         self.assertIn(START_MARKER, shown)
         self.assertIn('implement handoff', shown)
 
+    def test_configured_attempts_retry_invalid_replies_with_the_same_snapshot(self):
+        execute_command('sid', 'handoff config turn 2 attempts 3', self.root)
+        execute_command('sid', 'handoff on', self.root)
+        self.assertEqual(self.stop('t', 'original progress')['decision'], 'block')
+        preview = execute_command('sid', 'handoff show', self.root)
+        with journal('sid', self.root) as memory:
+            frozen = memory.meta['handoff_material']
+            snapshot = memory.meta['handoff_snapshot_id']
+        for attempt in (2, 3):
+            retry = self.stop('t', 'private_detail', stop_hook_active=True)
+            self.assertEqual(retry.get('decision'), 'block')
+            self.assertIn('original progress', retry['reason'])
+            self.assertNotIn('private_detail', retry['reason'])
+            self.assertLessEqual(len(retry['reason'].encode()), handoff.PROMPT_BYTES)
+            with journal('sid', self.root) as memory:
+                self.assertEqual(memory.meta['handoff_attempts'], attempt)
+                self.assertEqual(memory.meta['handoff_state'], 'requested')
+                self.assertEqual(memory.meta['handoff_material'], frozen)
+                self.assertEqual(memory.meta['handoff_snapshot_id'], snapshot)
+        self.assert_manual(self.stop('t', 'invalid again', stop_hook_active=True), 'invalid_markers', '标记')
+        self.assertEqual(self.stop('next'), {})
+        self.assertEqual(execute_command('sid', 'handoff show', self.root), preview)
+
+    def test_retry_after_missing_reply_can_deliver_and_stops_early(self):
+        execute_command('sid', 'handoff config attempts 3', self.root)
+        execute_command('sid', 'handoff now', self.root)
+        self.assertEqual(self.stop('t')['decision'], 'block')
+        retry = handle(dict(hook_event_name='Stop', session_id='sid', turn_id='t',
+                            stop_hook_active=True), self.root)
+        self.assertEqual(retry.get('decision'), 'block')
+        self.assertEqual(self.stop('t', VALID_HANDOFF, stop_hook_active=True), {})
+        self.assertEqual(self.stop('next'), {})
+        status = execute_command('sid', 'handoff status', self.root)
+        self.assertIn('state: delivered', status)
+        self.assertIn('\nattempts: 2\n', status)
+        self.assertNotIn('error:', status)
+
+    def test_attempts_never_reblock_an_unrelated_stop_hook_on_bad_reply(self):
+        execute_command('sid', 'handoff config attempts 3', self.root)
+        for turn in ('other', None):
+            with self.subTest(turn=turn):
+                execute_command('sid', 'handoff now', self.root)
+                self.assertEqual(self.stop('t')['decision'], 'block')
+                result = self.stop(turn, 'invalid', stop_hook_active=True)
+                self.assert_manual(result, 'invalid_markers', '标记')
+                self.assertEqual(self.stop('t'), {})
+                self.assertIn('\nattempts: 1\n', execute_command('sid', 'handoff status', self.root))
+
+    def test_configured_attempts_do_not_start_a_request_on_a_competing_continuation(self):
+        execute_command('sid', 'handoff config attempts 3', self.root)
+        execute_command('sid', 'handoff now', self.root)
+        self.assert_manual(self.stop('t', stop_hook_active=True), 'stop_hook_active', 'Stop Hook')
+        self.assertEqual(self.stop('t'), {})
+
     def test_missing_assistant_output_is_manual_required(self):
         self.policy(token_threshold=10, reserve_tokens=1, turn_threshold=1000)
         with journal('sid', self.root) as memory:
@@ -883,6 +937,59 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(load_state('sid', self.root).handoff.max_attempts, 3)
         with self.assertRaises(ValueError):
             execute_command('sid', 'handoff config unknown 1', self.root)
+
+    def test_config_validates_both_merged_reserves_before_saving(self):
+        execute_command('sid', 'handoff on', self.root)
+        path = self.root / 'sessions' / 'sid.json'
+        original = path.read_bytes()
+        for args, field in (
+                ('turn 90 reserve-turns 90', 'reserve-turns'),
+                ('reserve-turns 91 attempts 3', 'reserve-turns'),
+                ('turn 1', 'reserve-turns'),
+                ('token 100 reserve-tokens 101', 'reserve-tokens'),
+                ('reserve-tokens 250000', 'reserve-tokens'),
+                ('token 12000 turn 20', 'reserve-tokens')):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(ValueError, field):
+                    execute_command('sid', 'handoff config ' + args, self.root)
+                self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.stop('first'), {})
+        # Individually these thresholds conflict with the old reserves.
+        status = execute_command('sid', 'handoff config turn 1 token 5 reserve-turns 0 reserve-tokens 0',
+                                 self.root)
+        self.assertIn('turn threshold: 1', status)
+        self.assertIn('token cutoff: 5', status)
+        self.assertIn('handoff: on', status)
+
+    def test_legacy_invalid_reserves_suspend_automatic_handoff_until_corrected(self):
+        for field, bad, fix in (('reserve_turns', 90, 'reserve-turns 1'),
+                                ('reserve_tokens', 250001, 'reserve-tokens 1000')):
+            for enabled in (True, False):
+                with self.subTest(field=field, enabled=enabled):
+                    sid = field + str(enabled)
+                    execute_command(sid, 'handoff off', self.root)
+                    path = self.root / 'sessions' / f'{sid}.json'
+                    config = json.loads(path.read_text())
+                    config['handoff'].update({'enabled': enabled, field: bad})
+                    path.write_text(json.dumps(config))
+                    original = path.read_bytes()
+                    with journal(sid, self.root) as memory:
+                        memory.meta['last_total_tokens'] = 100
+                    event = dict(hook_event_name='Stop', session_id=sid, turn_id='t',
+                                 last_assistant_message='first answer')
+                    self.assertEqual(handle(event, self.root), {})
+                    status = execute_command(sid, 'handoff status', self.root)
+                    self.assertIn('handoff: off', status)
+                    self.assertIn('handoff config', status)
+                    self.assertIn(field.replace('_', '-'), status)
+                    with self.assertRaisesRegex(ValueError, field.replace('_', '-')):
+                        execute_command(sid, 'handoff on', self.root)
+                    self.assertEqual(path.read_bytes(), original)
+                    status = execute_command(sid, 'handoff config ' + fix, self.root)
+                    self.assertIn('handoff: off', status)
+                    self.assertNotIn('config error', status)
+                    self.assertIn('handoff: on', execute_command(sid, 'handoff on', self.root))
+                    self.assertEqual(handle(event, self.root), {})
 
     def test_replacing_handoff_archives_previous_file(self):
         from datetime import datetime, timezone

@@ -11,8 +11,9 @@ from time import time
 from typing import BinaryIO, Iterator
 
 from .history import History, Record
+from .handoff import observe_handoff_tokens
 from .memory import Memory, journal
-from .state import codex_home, load_state
+from .state import HandoffPolicy, codex_home, load_state
 
 
 def find_rollout(session_id: str) -> Path | None:
@@ -20,7 +21,8 @@ def find_rollout(session_id: str) -> Path | None:
     return logs[0] if len(logs) == 1 else None
 
 
-def resume_recording(session_id: str, root: Path, path: str | None) -> None:
+def resume_recording(session_id: str, root: Path, path: str | None, *,
+                     handoff: HandoffPolicy | None = None) -> None:
     # A paused turn may be interrupted before Stop advances the cursor. Do this
     # while the policy is still locked and before publishing the enabled state.
     with journal(session_id, root) as memory:
@@ -32,7 +34,8 @@ def resume_recording(session_id: str, root: Path, path: str | None) -> None:
         memory.meta.pop('restore', None)
         memory.meta.pop('compacting', None)
         if rollout and Path(rollout).is_file():
-            sync(memory, rollout, session_id, paused=True)
+            # Recording can be paused while automatic handoff is still active.
+            sync(memory, rollout, session_id, paused=True, handoff=handoff)
         else:
             memory.meta.pop('cursor', None)
 
@@ -226,7 +229,7 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[Record
         yield Record(offset, end, checksum, entry, prefix)
 
 
-def _update_usage(memory: Memory, info: dict | None) -> None:
+def _update_usage(memory: Memory, info: dict | None, handoff: HandoffPolicy | None = None) -> None:
     if not isinstance(info, dict):
         return
     usage = info.get('last_token_usage')
@@ -243,40 +246,41 @@ def _update_usage(memory: Memory, info: dict | None) -> None:
     if isinstance(current_used, int) and isinstance(current_window, int) and current_window > 0:
         memory.meta.update(percent=100 * current_used // current_window,
                            remaining=max(0, current_window-current_used))
+    if handoff is not None and type(used) is int and used >= 0:
+        observe_handoff_tokens(memory.meta, handoff)
 
 
-def sync_usage(memory: Memory, path: str | Path | None) -> None:
-    """Incrementally read token-count records while message recording is paused."""
+def sync_usage(memory: Memory, path: str | Path | None, handoff: HandoffPolicy | None = None,
+               *, session_id: str = '') -> None:
+    """Read new token samples without advancing the message or history cursor."""
     if not path or not Path(path).is_file():
         return
+    if not session_id and getattr(memory, 'session_db_path', None):
+        session_id = memory.session_db_path.stem
     try:
         with Path(path).open('rb') as stream:
             stat = os.fstat(stream.fileno())
             identity = f'{stat.st_dev}:{stat.st_ino}'
-            cursor = memory.meta.get('usage_cursor', {})
-            if not isinstance(cursor, dict) or cursor.get('file') != identity or cursor.get('offset', 0) > stat.st_size:
-                cursor = {'file': identity, 'offset': 0}
-            stream.seek(cursor.get('offset', 0))
-            while True:
-                line = stream.readline()
-                if not line or not line.endswith(b'\n'):
-                    # Re-read a partial JSONL line on the next hook event.
-                    break
-                try:
-                    entry = json.loads(line)
-                except (ValueError, RecursionError):
-                    cursor['offset'] = stream.tell()
-                    continue
-                payload = entry.get('payload') if isinstance(entry, dict) else None
-                if isinstance(payload, dict) and payload.get('type') == 'token_count':
-                    _update_usage(memory, payload.get('info'))
-                cursor['offset'] = stream.tell()
+            previous = memory.meta.get('usage_cursor') or memory.meta.get('cursor') or {}
+            offset = previous.get('offset') if isinstance(previous, dict) else None
+            cursor = {'file': identity, 'offset': 0}
+            if (type(offset) is int and previous.get('file') == identity and 0 <= offset <= stat.st_size
+                    and ('guard' not in previous or previous['guard'] == _guard(stream, offset))):
+                cursor['offset'] = offset
+                if 'seen_meta' in previous:
+                    cursor['seen_meta'] = previous['seen_meta']
+            for record in _entries(stream, cursor, session_id):
+                payload = record.entry['payload']
+                if payload.get('type') == 'token_count':
+                    _update_usage(memory, payload.get('info'), handoff)
+            cursor['guard'] = _guard(stream, cursor['offset'])
             memory.meta['usage_cursor'] = cursor
     except OSError:
         return
 
 
-def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bool = False) -> None:
+def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bool = False,
+         handoff: HandoffPolicy | None = None) -> None:
     if not path or not Path(path).is_file():
         return
     db_path = getattr(memory, 'session_db_path', None)
@@ -291,6 +295,7 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
         identity = f'{stat.st_dev}:{stat.st_ino}'
         cursor = _cursor(memory, stream, Path(path), stat.st_size, identity)
         if paused:
+            sync_usage(memory, path, handoff, session_id=session_id)
             cursor.pop('history_generation', None)
             cursor.pop('prefix', None)
             cursor['offset'] = stat.st_size
@@ -301,6 +306,13 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
             cursor['guard_offset'] = cursor['offset']
             memory.meta['cursor'] = cursor
             return
+        # PostToolUse may have observed part of this batch already. Do not
+        # replay those samples with a newer context window or reset guard.
+        usage = memory.meta.pop('usage_cursor', {})
+        observed = usage.get('offset') if isinstance(usage, dict) else None
+        if (type(observed) is not int or usage.get('file') != identity or not 0 <= observed <= stat.st_size
+                or usage.get('guard') != _guard(stream, observed)):
+            observed = 0
         history = None
         if os.environ.get('CODEX_SESSION_CONTROLS_HISTORY') != '0':
             start = max(cursor.get('history_start', 0), cursor['offset'])
@@ -349,8 +361,8 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
             if kind == 'task_complete':
                 memory.mark_turn_completed(payload.get('turn_id') or cursor.get('turn'))
                 cursor['turn'] = ''
-            if kind == 'token_count':
-                _update_usage(memory, payload.get('info'))
+            if kind == 'token_count' and record.end_offset > observed:
+                _update_usage(memory, payload.get('info'), handoff)
             if entry.get('type') not in ('event_msg', 'response_item'):
                 continue
             metadata = entry.get('metadata')

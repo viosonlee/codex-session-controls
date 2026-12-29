@@ -12,6 +12,7 @@ import tempfile
 from typing import Any
 
 from .redaction import has_current_redaction, redact, redact_fields
+from .state import HandoffPolicy
 
 START_MARKER = "<!-- CS_SESSION_HANDOFF:v1 -->"
 END_MARKER = "<!-- /CS_SESSION_HANDOFF -->"
@@ -66,6 +67,19 @@ def handoff_error_message(code: str | None, section: str | None = None, *, inclu
 def clear_handoff_error(meta: dict) -> None:
     for key in ("handoff_error", "handoff_error_code", "handoff_error_section"):
         meta.pop(key, None)
+
+
+def observe_handoff_tokens(meta: dict, policy: HandoffPolicy) -> None:
+    """Latch a crossing before another sample or compaction replaces the usage."""
+    if not policy.enabled or meta.get('handoff_state', 'idle') != 'idle':
+        return
+    used = meta.get('last_total_tokens')
+    if type(used) is not int:
+        return
+    if used < policy.token_cutoff(meta.get('last_context_window')):
+        meta['handoff_token_rearm_pending'] = False
+    elif not meta.get('handoff_token_rearm_pending'):
+        meta.setdefault('handoff_pending_tokens', used)
 
 
 def _recall_matches(text: str, recall: dict | None) -> bool:
@@ -367,6 +381,19 @@ def handoff_path(root: Path, session_id: str) -> Path:
     return root / "handoffs" / f"{safe}.md"
 
 
+def save_handoff_draft(root: Path, session_id: str, material: dict) -> Path:
+    """Keep a copyable recovery draft separate from validated assistant replies."""
+    final = handoff_path(root, session_id)
+    path = final.parent / 'drafts' / final.name
+    body = render_deterministic_handoff(material)
+    if not is_handoff_output(body, material['recall']):
+        raise ValueError('invalid recovery draft')
+    final.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    _write_handoff(path, body + '\n')
+    return path
+
+
 def save_handoff(root: Path, session_id: str, *, trigger: str | None,
                  snapshot_id: int | None, material: dict, final_output: str,
                  created_at: str, epoch: int) -> Path:
@@ -398,6 +425,11 @@ def save_handoff(root: Path, session_id: str, *, trigger: str | None,
             archived = history / f"{stamp}-{epoch}.md"
         shutil.copy2(path, archived)
         os.chmod(archived, 0o600)
+    _write_handoff(path, payload)
+    return path
+
+
+def _write_handoff(path: Path, payload: str) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -410,7 +442,6 @@ def save_handoff(root: Path, session_id: str, *, trigger: str | None,
             os.unlink(name)
         except FileNotFoundError:
             pass
-    return path
 
 
 def matches_handoff_request(material: dict | None, session_id: str, meta: dict) -> bool:
