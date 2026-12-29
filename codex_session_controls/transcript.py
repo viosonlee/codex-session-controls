@@ -46,6 +46,36 @@ def _after_resume(timestamp: str | None, resumed_at: float) -> bool:
         return False
 
 
+def _media_wrapper(content: list, index: int, text: str, kinds: list | None) -> bool:
+    if isinstance(kinds, list) and index < len(kinds):
+        return kinds[index] in ('images.wrapper', 'audio.wrapper', 'user.image_preparation_error',
+                                'user.audio_preparation_error')
+    # Older logs label local media with adjacent text parts.
+    before = content[index - 1] if index else None
+    after = content[index + 1] if index + 1 < len(content) else None
+    if isinstance(after, dict) and after.get('type') in ('input_image', 'input_audio'):
+        return bool(re.fullmatch(r'<(?:image|audio)(?: [^>]*)?>', text))
+    return (isinstance(before, dict) and before.get('type') in ('input_image', 'input_audio')
+            and text in ('</image>', '</audio>'))
+
+
+def _content_text(payload: dict, content: list) -> str:
+    metadata = payload.get('internal_chat_message_metadata_passthrough') or {}
+    kinds = metadata.get('content_item_kinds') if isinstance(metadata, dict) else None
+    parts = []
+    for index, part in enumerate(content):
+        if not isinstance(part, dict) or part.get('type') not in ('input_text', 'output_text', 'text'):
+            continue
+        text = part.get('text')
+        if not isinstance(text, str):
+            continue
+        if payload['role'] == 'user' and _media_wrapper(content, index, text, kinds):
+            continue
+        parts.append(text)
+    # UserPromptSubmit concatenates the original text parts without a separator.
+    return ''.join(parts) if payload['role'] == 'user' else '\n'.join(parts)
+
+
 def _message(payload: dict) -> tuple[str, str] | None:
     kind = payload.get('type')
     if payload.get('phase') in ('analysis', 'reasoning'):
@@ -58,8 +88,7 @@ def _message(payload: dict) -> tuple[str, str] | None:
         content = payload.get('content')
         if role not in ('user', 'assistant') or not isinstance(content, list):
             return None
-        body = '\n'.join(part['text'] for part in content if isinstance(part, dict)
-                         and part.get('type') in ('input_text', 'output_text', 'text') and isinstance(part.get('text'), str))
+        body = _content_text(payload, content)
     else:
         return None
     if not isinstance(body, str) or not body.strip():
@@ -203,20 +232,32 @@ def _update_usage(memory: Memory, info: dict | None) -> None:
 
 
 def sync_usage(memory: Memory, path: str | Path | None) -> None:
-    """Read only token-count records while local recording is paused."""
+    """Incrementally read token-count records while message recording is paused."""
     if not path or not Path(path).is_file():
         return
     try:
         with Path(path).open('rb') as stream:
-            for line in stream:
+            stat = os.fstat(stream.fileno())
+            identity = f'{stat.st_dev}:{stat.st_ino}'
+            cursor = memory.meta.get('usage_cursor', {})
+            if not isinstance(cursor, dict) or cursor.get('file') != identity or cursor.get('offset', 0) > stat.st_size:
+                cursor = {'file': identity, 'offset': 0}
+            stream.seek(cursor.get('offset', 0))
+            while True:
+                line = stream.readline()
+                if not line or not line.endswith(b'\n'):
+                    # Re-read a partial JSONL line on the next hook event.
+                    break
                 try:
                     entry = json.loads(line)
                 except (ValueError, RecursionError):
+                    cursor['offset'] = stream.tell()
                     continue
                 payload = entry.get('payload') if isinstance(entry, dict) else None
-                if not isinstance(payload, dict) or payload.get('type') != 'token_count':
-                    continue
-                _update_usage(memory, payload.get('info'))
+                if isinstance(payload, dict) and payload.get('type') == 'token_count':
+                    _update_usage(memory, payload.get('info'))
+                cursor['offset'] = stream.tell()
+            memory.meta['usage_cursor'] = cursor
     except OSError:
         return
 

@@ -11,8 +11,8 @@ import sys
 from .commands import CommandError, execute_command
 from .install import install, uninstall
 from .memory import journal
-from .state import codex_home, load_state, session_controls_home
-from .transcript import sync
+from .state import load_state, locked_file, session_controls_home, session_path
+from .transcript import find_rollout, sync
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,20 +62,18 @@ def main(argv: list[str] | None = None) -> int:
             print(load_state(sid, session_controls_home()).to_dict())
         elif args.command == 'sync':
             root = session_controls_home()
-            state = load_state(sid, root)
-            if state.compression.mode == 'native':
-                raise ValueError('session controls paused, use on first')
-            path = args.transcript
-            if path is None:
-                logs = list((codex_home() / 'sessions').rglob(f'rollout-*-{sid}.jsonl'))
-                if len(logs) != 1:
+            with locked_file(session_path(sid, root)):
+                state = load_state(sid, root)
+                if state.compression.mode == 'native':
+                    raise ValueError('session controls paused, use on first')
+                path = args.transcript or find_rollout(sid)
+                if path is None:
                     raise ValueError('specify a unique rollout with --transcript PATH')
-                path = logs[0]
-            if not path.is_file():
-                raise ValueError('missing transcript file')
-            with journal(sid, root) as memory:
-                sync(memory, str(path), sid)
-                memory.checkpoint(state.compression)
+                if not path.is_file():
+                    raise ValueError('missing transcript file')
+                with journal(sid, root) as memory:
+                    sync(memory, path, sid)
+                    memory.checkpoint(state.compression)
             print(execute_command(sid, 'recall stats', root))
         else:
             line = tokens[0] if len(tokens) == 1 else shlex.join(tokens)

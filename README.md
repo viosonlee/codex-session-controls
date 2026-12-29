@@ -80,7 +80,7 @@ sending it to the model:
 :cs scope session
 :cs snapshot
 :cs snapshot list
-:cs restore 1               # insert excerpts on the next ordinary prompt
+:cs restore 1               # retry on ordinary prompts until an excerpt fits
 :cs doctor
 :cs benchmark               # offline, temporary synthetic corpus
 
@@ -244,6 +244,9 @@ its own prompt without additional recall.
   at their saved cursor. Set `CODEX_SESSION_CONTROLS_HISTORY=0` in the hook or
   CLI environment to stop indexing new events while keeping ordinary memory
   enabled. See the [history plan](docs/history-recall-plan.md) for coverage.
+- Re-enabling recording skips the paused part of the rollout. If the file is
+  unavailable at that point or gets replaced, the first sync of the new file
+  imports only records timestamped after recording resumed.
 - Project and global scopes share explicitly saved notes only. Select the same
   scope in each session. Project identity uses the nearest Git working tree or
   the working directory. Setting the same key supersedes the old note. Ordinary

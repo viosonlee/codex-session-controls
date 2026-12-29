@@ -133,9 +133,46 @@ class Memory:
         self.meta.setdefault('turn_count', 0)
         self.meta.setdefault('turn_count_quality', 'exact')
         self.meta.setdefault('aborted_turns', [])
+        if not self.meta.get('media_linked'):
+            self._link_media_copies()
+            self.meta['media_linked'] = True
         self.fts = bool(db.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0])
         if self.fts:
             db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(tokens)")
+            if not self.meta.get('fts_ready'):
+                self._backfill_index()
+                self.meta['fts_ready'] = True
+
+    def _link_media_copies(self) -> None:
+        # Old imports joined the media labels and the text with newlines. Only
+        # hide a duplicate if the same turn already has its exact plain prompt.
+        wrapper = re.compile(r'(?:^|\n)<(image|audio)(?: name=[^\n]*)?>\n</\1>(?:\n|$)', re.M)
+        rows = self.db.execute("""SELECT id, source, body FROM messages
+            WHERE role='user' AND source IS NOT NULL AND replaced_by IS NULL
+            AND (instr(body, '</image>') OR instr(body, '</audio>'))""")
+        for row in rows:
+            plain = wrapper.sub('', row['body'])
+            if plain == row['body']:
+                continue
+            turn = row['source'].rsplit(':', 2)[0]
+            original = self.db.execute("SELECT id, body IS NULL AS forgotten FROM messages WHERE source=?",
+                                       (_source(turn, 'user', plain),)).fetchone()
+            if original:
+                self.db.execute("""UPDATE messages SET replaced_by=?,
+                    body=CASE WHEN ? THEN NULL ELSE body END WHERE id=?""",
+                    (original['id'], original['forgotten'], row['id']))
+
+    def _backfill_index(self) -> None:
+        # A scan-only build may have inserted or forgotten rows since the last FTS writer.
+        self.db.execute("DELETE FROM search_index WHERE rowid IN (SELECT id FROM messages WHERE body IS NULL)")
+        missing = self.db.execute("""SELECT id, label, body FROM messages WHERE body IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM search_index WHERE rowid=messages.id)""")
+        for item in missing:
+            self._index(item['id'], item['label'], item['body'])
+
+    def _index(self, key: int, label: str, body: str) -> None:
+        tokens = terms(f'{label} {body}')
+        self.db.execute("INSERT INTO search_index(rowid,tokens) VALUES (?,?)", (key, " ".join(tokens)))
 
     def add(self, role: str, body: str, turn: str = "", created: str = "", label: str = "",
             *, return_existing: bool = False) -> int | None:
@@ -155,8 +192,9 @@ class Memory:
             return None
         key = cursor.lastrowid
         if self.fts:
-            tokens = terms(f'{label} {body}')
-            self.db.execute("INSERT INTO search_index(rowid,tokens) VALUES (?,?)", (key, " ".join(tokens)))
+            self._index(key, label, body)
+        else:
+            self.meta.pop('fts_ready', None)
         if label:
             self.db.execute("UPDATE messages SET replaced_by=? WHERE label=? AND id<? AND replaced_by IS NULL",
                             (key, label, key))
@@ -190,12 +228,21 @@ class Memory:
         self.db.execute("INSERT OR IGNORE INTO completed_turns(turn_id) VALUES (?)", (turn,))
 
     def forget(self, key: int) -> None:
-        # Keep only a source marker so replaying a transcript cannot resurrect a forgotten row.
-        cursor = self.db.execute("UPDATE messages SET body=NULL,label=NULL WHERE id=? AND body IS NOT NULL", (key,))
-        if not cursor.rowcount:
+        row = self.db.execute("SELECT role, replaced_by FROM messages WHERE id=? AND body IS NOT NULL", (key,)).fetchone()
+        if not row:
             raise ValueError("memory not found")
+        keys = [(key,)]
+        if row['role'] == 'user':
+            original = row['replaced_by'] or key
+            keys = [(original,)]
+            copies = self.db.execute("SELECT id FROM messages WHERE role='user' AND replaced_by=?", (original,))
+            keys.extend((item['id'],) for item in copies)
+        # Keep source markers so replaying a transcript cannot resurrect a forgotten row.
+        self.db.executemany("UPDATE messages SET body=NULL,label=NULL WHERE id=?", keys)
         if self.fts:
-            self.db.execute("DELETE FROM search_index WHERE rowid=?", (key,))
+            self.db.executemany("DELETE FROM search_index WHERE rowid=?", keys)
+        else:
+            self.meta.pop('fts_ready', None)
 
     def recent(self, count: int = 10, boundary: int | None = None) -> list[sqlite3.Row]:
         return self.db.execute("""SELECT * FROM messages WHERE body IS NOT NULL AND replaced_by IS NULL
@@ -207,6 +254,18 @@ class Memory:
             common = {'之前', '以前', '这个', '那个', '上次', '怎么', '什么', '如何', '我们', '一下', '帮我',
                       '的要', '是什', '前的', 'previous', 'earlier', 'remember', 'last', 'time'}
             words = [word for word in words if word not in common]
+            # Small domain-neutral expansions help natural-language questions
+            # find terse notes without changing the stored lexical index.
+            synonyms = {
+                'verify': ('test', 'check', 'validate'), 'validate': ('test', 'check', 'verify'),
+                'implementation': ('code', 'build'), 'credential': ('token', 'auth'),
+                'expiry': ('validity', 'expire'), '有效期': ('过期', '令牌'),
+                '凭据': ('认证', '令牌'), '验证': ('测试', '检查'),
+            }
+            expanded = [alt for word in words for alt in synonyms.get(word, ())]
+            if {'有效', '效期', '据有'} & set(words):
+                expanded.extend(('过期', '令牌'))
+            words = list(dict.fromkeys(words + expanded))[:48]
             if not words:
                 return []
         active = "body IS NOT NULL AND replaced_by IS NULL"

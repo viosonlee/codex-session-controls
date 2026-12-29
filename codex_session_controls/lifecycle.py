@@ -153,8 +153,9 @@ def _budget(memory: Memory) -> int:
 def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Path, turn: str = '') -> list[dict]:
     if _budget(memory) <= len(HISTORY_HEADER.encode()):
         return []
+    continuation = re.search(r'上次.{0,4}(做了|说了|聊了)|继续上次|where did we leave off', query, re.I)
     explicit = re.search(r'之前|以前|原来|上次|最初|历史|回忆|先前|remember|previous|earlier|last time', query, re.I)
-    if state.recall_mode == 'passive' and not explicit:
+    if state.recall_mode == 'passive' and not (explicit or continuation):
         return []
     limit = 8 if state.recall_mode == 'deep' else 3
     results = []
@@ -179,9 +180,13 @@ def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Pa
         if row['id'] in indexed_messages or (row['role'] == 'user' and turn and row['turn_id'] == turn):
             continue
         results.append(record(row, query))
-    if not results and re.search(r'上次.{0,4}(做了|说了|聊了)|继续上次|where did we leave off', query, re.I):
+    if not results and continuation:
         results = [record(row) for row in memory.recent(limit) if row['body'] != query]
     return results[:limit]
+
+
+def _reference(item: dict) -> str:
+    return f"{item.get('scope', 'session')}:{item['id']}"
 
 
 def _context(state: SessionState, memory: Memory, items: list[dict], previous: dict) -> str:
@@ -205,7 +210,7 @@ def _context(state: SessionState, memory: Memory, items: list[dict], previous: d
     excerpts = []
     delivered = []
     for item in items:
-        ref = f"{item.get('scope', 'session')}:{item['id']}"
+        ref = _reference(item)
         if item.get('scope') == 'history' and item['session_id'] != state.session_id:
             ref = f"history:{item['ref']}"
         if ref in previous.get('items', []):
@@ -285,6 +290,7 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
             return {}
         pending_handoff = name == 'UserPromptSubmit' and memory.meta.get('handoff_state') == 'requested'
         items = []
+        restoring = False
         if name == 'SessionStart':
             source = event.get('source')
             if source == 'compact':
@@ -303,7 +309,8 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
             if state.recall and not pending_handoff:
                 memory.meta['queries'] = memory.meta.get('queries', 0) + 1
                 if 'restore' in memory.meta:
-                    items = memory.restore(memory.meta.pop('restore'))
+                    restoring = True
+                    items = memory.restore(memory.meta['restore'])
                 else:
                     items = _recall(memory, state, query, root, Path(event.get('cwd') or Path.cwd()), turn)
             memory.add('user', query, turn)
@@ -314,6 +321,10 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
             context = notice
         else:
             context = _context(state, memory, items, previous)
+        # Count excerpts already delivered by SessionStart, but never rules alone.
+        # An empty snapshot has no remaining items after forget or replacement.
+        if restoring and (not items or any(_reference(item) in previous['items'] for item in items)):
+            memory.meta.pop('restore')
         if name == 'SessionStart':
             memory.meta['injected'] = previous
     if context:
