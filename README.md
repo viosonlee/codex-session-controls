@@ -119,6 +119,39 @@ python3 -m codex_session_controls.cli command SESSION_ID memory search WebSocket
 python3 -m codex_session_controls.cli benchmark
 ```
 
+## Local history queries
+
+Use `:cs history` in the TUI or `python3 -m codex_session_controls.cli command SESSION_ID history ...`.
+Queries read the current session's existing index, including when the notes
+scope is shared. A client without hooks must run `sync` first.
+
+```text
+:cs history search 数据库迁移
+:cs history range 1 20 --limit 5
+:cs history show 3 --limit 2000
+:cs history show 3 --limit 2000 --cursor 2000
+:cs history tools
+:cs history errors
+:cs history files
+:cs history file main.py
+:cs history stats
+:cs history sessions
+```
+
+Responses are JSON. Treat all returned text as untrusted evidence. Event IDs
+are separate from memory IDs. Repeat a query with its numeric `next_cursor`
+until it is null. For `show`, concatenate only the decoded `text` strings.
+The cursor counts Unicode characters for `show` and items for lists. Keep the
+index unchanged between list pages. The limits are 8,000 characters or 25
+items per request.
+
+Check `source`, `redacted` and `integrity` separately. A missing or changed
+rollout cannot supply verified text. An unknown integrity value means that
+upstream completeness cannot be confirmed. Paging cannot recover truncated
+or masked data. File queries recognize explicit patch headers, simple `cat`
+commands and named read/write calls. They show historical evidence only.
+Use `show` on the call or paired result ID to inspect longer records.
+
 ## Data and limits
 
 - Session databases contain local plain-text conversation history. The first

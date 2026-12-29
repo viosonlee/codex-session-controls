@@ -322,6 +322,7 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs reset — restore defaults for this session",
             ":cs recall on|off|auto|passive|deep|last|stats",
             ":cs handoff status|on|off|now|show|reset",
+            ":cs history search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
             ":cs memory list | search TEXT | show ID | set KEY TEXT | forget ID",
             ":cs scope session|project|global — select the notes store",
             ":cs snapshot [list] | restore ID | doctor | benchmark",
@@ -332,6 +333,9 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             "Thresholds trigger local snapshots. Codex controls native compaction.",
             "The old :vcc prefix remains available as an alias.",
         ])
+    if action == 'history':
+        from .history_query import run
+        return run(session_id, tokens[1:], root or session_controls_home())
     if action == 'benchmark':
         from .benchmark import benchmark
         return benchmark()
