@@ -16,7 +16,7 @@ from .redaction import redact
 from .state import session_path
 from .transcript import _message
 
-_USAGE = 'history search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions'
+_USAGE = 'history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions'
 _EXIT = re.compile(r'(?im)^\s*(?:process exited with code|exit code:?)\s*(-?\d+)\b')
 _ERROR = re.compile(r'(?im)^\s*(?:\w*error\b|traceback \(|fatal:|failed\b|panic:)')
 _PATCH = re.compile(r'^\*\*\* (Add|Update|Delete) File: (.+)$', re.M)
@@ -41,7 +41,7 @@ def _options(args: list[str]) -> tuple[str, list[str], int, int]:
         else:
             limit = min(_number(value), 8000 if action == 'show' else 25)
     counts = {'show': 1, 'range': 2, 'tools': 0, 'errors': 0, 'files': 0, 'file': 1, 'stats': 0, 'sessions': 0}
-    if action == 'search':
+    if action in ('ask', 'search'):
         if not ' '.join(rest).strip():
             raise ValueError(_USAGE)
     elif counts.get(action) != len(rest):
@@ -166,7 +166,7 @@ def _status(output: dict | None) -> str:
     text = output['text']
     match = _EXIT.search(text)
     if match:
-        return 'success' if int(match[1]) == 0 else 'failure'
+        return 'success' if re.fullmatch(r'-?0+', match[1]) else 'failure'
     if _ERROR.search(text):
         return 'failure'
     return 'unknown'
@@ -205,7 +205,138 @@ def _preview(item: dict, query: str = '') -> dict:
     return summary
 
 
-def _query(db, sources, action, args, cursor, limit):
+_LOOKUP = re.compile(
+    r'(?:codex-session-controls|codex_session_controls\.cli)\s+(?:current|command\s+\S+)\s+history\b'
+    r'|[:/!]cs\s+history\b', re.I)
+_RESPONSE = re.compile(r'\{\s*"untrusted"\s*:\s*true\s*,\s*"(?:items|id|events)"')
+
+
+def _candidates(events, turns, current_turn, query, action):
+    """Suppress query echoes in ranked lists only. Direct IDs remain inspectable."""
+    skip = set()
+    for item in events.values():
+        if item['kind'] == 'tool_call':
+            if item['tool_name'] in ('apply_patch', 'read_file', 'write_file'):
+                continue
+            # Shell calls can contain either quoted commands or argv arrays.
+            command = re.sub(r"""[\\'",]+""", ' ', item['text'])
+            lookup = item['tool_name'] in ('history', 'history_query') or _LOOKUP.search(command)
+        elif item['kind'] == 'tool_result':
+            # A CLI response may survive a missing or ambiguous call.
+            lookup = _RESPONSE.search(item['text'])
+        else:
+            continue
+        if lookup:
+            skip.update((item['id'], item['paired_id']))
+    items = [item for key, item in events.items() if key not in skip and item['source'] == 'rollout']
+    # A live user prompt can already be in the rollout when the hook fires.
+    # Keep earlier occurrences of the same text. A keyword search can still
+    # find a task description once work has been recorded after it.
+    pending = True
+    for item in reversed(items):
+        if item['kind'] == 'user':
+            turn = turns[item['id']][2]
+            active = current_turn and turn == current_turn
+            if (active and (pending or action == 'ask')) or (
+                    pending and action == 'ask' and item['text'].strip() == redact(query).strip()):
+                items.remove(item)
+            break
+        if item['kind'] != 'commentary':
+            pending = False
+    return items
+
+
+_QUESTION_WORDS = re.compile(
+    r'之前|以前|上次|先前|最初|第一次|历史|当时|后来|最后|我们|请问|为什么|什么|怎么|如何|是否|'
+    r'失败|报错|错误|修复|解决|复测|重跑|通过|结果|测试|命令|了吗|的|了|'
+    r'\b(?:previous(?:ly)?|earlier|last time|why|how|what|was|were|did|we|it|the|and|'
+    r'fail(?:ed|ure)?|fix(?:ed)?|retest(?:ed)?|pass(?:ed)?|error|result|tests?|command)\b', re.I)
+_DEBUG = re.compile(r'失败|报错|错误|修复|解决|复测|重跑|fail|error|fix|retest|rerun', re.I)
+
+
+def _command(call: dict):
+    """Compare the recorded command and working directory, ignoring polling options."""
+    if (call['tool_name'] not in ('exec_command', 'shell_command') or call['redacted']
+            or call['integrity'] == 'truncated'):
+        return None
+    try:
+        args = json.loads(call['text'])
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(args, dict):
+        cmd = args.get('cmd', args.get('command'))
+        if isinstance(cmd, str) and cmd.strip():
+            return cmd, args.get('workdir', args.get('cwd'))
+    return None
+
+
+def _follow_up(failed, calls, turns):
+    """Surface possible changes and retries without asserting causality."""
+    command = _command(calls[failed])
+    after = max(failed, calls[failed]['paired_id'])
+    change = None
+    repeats = []
+    for key, call in calls.items():
+        # Stay within the source generation and uninterrupted attempt.
+        if key <= after or turns[key][:2] != turns[failed][:2]:
+            continue
+        if command and _command(call) == command:
+            repeats.append(key)
+        if key - after <= 20 and not change and call['tool_name'] in ('apply_patch', 'write_file'):
+            change = key
+    if change and (change < repeats[-1] if repeats else turns[change] == turns[failed]):
+        yield change, 'nearby_change'
+    # Include the last observed outcome in a three-slot automatic excerpt.
+    for key in reversed(repeats):
+        yield key, 'repeated_command'
+
+
+def _evidence(items, events, turns, query):
+    """Rank hits plus a small window of leads. Only indexed pairs imply an association."""
+    topic = ' '.join(_QUESTION_WORDS.sub(' ', query).split())
+    generic = not terms(topic) and _DEBUG.search(query)
+    hits = [] if generic else _search(items, topic or query)
+    # Collapse both sides of a verified pair into one slot, even for reverse arrival.
+    calls = {i['id']: i for i in items if i['kind'] == 'tool_call'}
+    matches = {}
+    for hit in hits:
+        item = calls.get(hit['paired_id'], hit)
+        matches[item['id']] = item
+
+    failures = [i for i in items if i['kind'] == 'tool_result' and _status(i) == 'failure']
+    leads = {}
+    if generic and failures:
+        last = failures[-1]
+        leads[calls.get(last['paired_id'], last)['id']] = 'recent_failure'
+    elif failures:
+        failed_ids = {i['paired_id'] for i in failures if i['paired_id'] in calls}
+        by_turn = {}
+        for k in calls:
+            if k in failed_ids and turns[k][2]:
+                by_turn.setdefault(turns[k], k)
+        for key, hit in matches.items():
+            if key in failed_ids:
+                leads[key] = 'matched'
+                break
+            if hit['kind'] in ('user', 'assistant', 'commentary') and turns[key] in by_turn:
+                leads[by_turn[turns[key]]] = 'same_turn_failure'
+                break
+    failed = next(iter(leads), None)
+    if failed in calls:
+        leads.update(_follow_up(failed, calls, turns))
+    for key in matches:
+        leads.setdefault(key, 'matched')
+    for key, reason in leads.items():
+        item = dict(events[key], reason=reason)
+        if item['kind'] == 'tool_call':
+            result = events.get(item['paired_id'])
+            item['status'] = _status(result)
+            if result:
+                item['result'] = _preview(result, topic)
+        yield item
+
+
+def _query(db, sources, action, args, cursor, limit, *, current_turn=None, indexed_messages=None):
     if action == 'sessions':
         return {'items': [sources.session]}
     if action == 'show':
@@ -214,7 +345,7 @@ def _query(db, sources, action, args, cursor, limit):
         first, last = map(_number, args)
         if last < first:
             raise ValueError('invalid history range')
-    events, pairs, coverage = {}, {}, []
+    events, pairs, coverage, turns = {}, {}, [], {}
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='history_events'").fetchone():
         if action == 'stats':
             coverage = [dict(row) for row in db.execute('''SELECT generation,start_offset,end_offset
@@ -225,6 +356,10 @@ def _query(db, sources, action, args, cursor, limit):
                  FROM history_events e JOIN history_sources s ON s.generation=e.generation
                  WHERE s.session_id=?"""
         params = [sources.session]
+        if action in ('ask', 'search') and current_turn is None:
+            row = db.execute('SELECT data FROM metadata WHERE id=1').fetchone()
+            if row:
+                current_turn = json.loads(row[0]).get('cursor', {}).get('turn')
         if action == 'show':
             sql += ' AND e.id IN (?,?)'
             params.extend([key, pairs.get(key)])
@@ -234,6 +369,10 @@ def _query(db, sources, action, args, cursor, limit):
         elif action in ('tools', 'files', 'file', 'errors'):
             sql += " AND e.kind IN ('tool_call','tool_result')"
         for row in db.execute(sql + ' ORDER BY e.id', params):
+            if action in ('ask', 'search'):
+                if indexed_messages is not None and row['message_id'] is not None:
+                    indexed_messages.add(row['message_id'])
+                turns[row['id']] = (row['generation'], row['attempt'], row['turn_id'])
             item = sources.read(row)
             item['paired_id'] = pairs.get(row['id'])
             events[row['id']] = item
@@ -253,9 +392,13 @@ def _query(db, sources, action, args, cursor, limit):
                     truncated=sum(item['integrity'] == 'truncated' for item in items),
                     unpaired=sum(item['kind'].startswith('tool_') and not item['paired_id'] for item in items))
     query = ''
-    if action == 'search':
+    if action in ('search', 'ask'):
         query = ' '.join(args)
-        items = _search(items, query)
+        items = _candidates(events, turns, current_turn, query, action)
+        if action == 'ask':
+            items = list(_evidence(items, events, turns, query))
+        else:
+            items = _search(items, query)
     elif action == 'errors':
         items = [item for item in items if item['kind'] == 'tool_result' and _status(item) == 'failure']
     elif action in ('files', 'file'):
@@ -271,6 +414,15 @@ def _query(db, sources, action, args, cursor, limit):
     end = cursor + limit
     return dict(items=[_preview(item, query) for item in items[cursor:end]], unavailable=unavailable,
                 next_cursor=end if end < len(items) else None)
+
+
+def recall(db: sqlite3.Connection, session: str, query: str, limit: int, turn: str) -> tuple[list[dict], set[int]]:
+    """Use the hook's own transaction so just-synced events are visible."""
+    indexed_messages = set()
+    with ExitStack() as stack:
+        page = _query(db, Sources(stack, session), 'ask', [query], 0, limit,
+                      current_turn=turn, indexed_messages=indexed_messages)
+    return [dict(item, scope='history') for item in page['items']], indexed_messages
 
 
 def run(session: str, args: list[str], root: Path) -> str:

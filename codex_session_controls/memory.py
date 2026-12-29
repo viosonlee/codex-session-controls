@@ -357,7 +357,7 @@ class Memory:
 
         def evidence(row: sqlite3.Row, label: str = '') -> dict:
             # Mask before excerpting: a cutoff can split a recognizable credential.
-            return record(row, label=label, for_handoff=True)
+            return record(row, label=label)
 
         if baseline is not None:
             refs, rows = self._handoff_window(baseline, snapshot['boundary'] if snapshot else 2**63-1)
@@ -460,10 +460,10 @@ class Memory:
         return result
 
 
-def record(row: sqlite3.Row, query: str = "", label: str = "", *, for_handoff: bool = False) -> dict:
-    body = redact(row['body']) if for_handoff else row['body']
-    return {"id": row['id'], "role": row['role'], "time": row['created'], "label": label or row['label'],
-            "text": excerpt(body, query)}
+def record(row: sqlite3.Row, query: str = "", label: str = "") -> dict:
+    """Mask before cutting model-facing excerpts, including notes and restores."""
+    return {"id": row['id'], "role": row['role'], "time": row['created'], "label": redact(label or row['label'] or ''),
+            "text": excerpt(redact(row['body']), query)}
 
 
 def _prepare_handoff(material: dict) -> dict:

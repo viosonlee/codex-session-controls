@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 
+from . import history_query
 from .memory import Memory, journal, open_memory, record, shared_path
 from .state import SessionState, load_state, locked_file, save_state, session_path, utc_now
 from .transcript import sync, sync_usage
@@ -144,12 +146,28 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
     return {'decision': 'block', 'reason': prompt}
 
 
-def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Path) -> list[dict]:
+def _budget(memory: Memory) -> int:
+    return min(MAX_BYTES, memory.meta.get('remaining', MAX_BYTES * 4) // 4)
+
+
+def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Path, turn: str = '') -> list[dict]:
+    if _budget(memory) <= len(HISTORY_HEADER.encode()):
+        return []
     explicit = re.search(r'之前|以前|原来|上次|最初|历史|回忆|先前|remember|previous|earlier|last time', query, re.I)
     if state.recall_mode == 'passive' and not explicit:
         return []
     limit = 8 if state.recall_mode == 'deep' else 3
     results = []
+    indexed_messages = set()
+    # Re-reading verified rollouts is more expensive than ordinary note lookup.
+    # Reserve it for retrospective questions and keep the same total slot limit.
+    retrospective = explicit or re.search(
+        r'当时|后来|第一次|复测(结果|通过|了吗)|为什么.{0,12}(失败|报错)|怎么.{0,12}(修复|解决)的|'
+        r'\b(?:why did|how did|what was|did .* pass)\b', query, re.I)
+    if retrospective and os.environ.get('CODEX_SESSION_CONTROLS_HISTORY') != '0':
+        results, indexed_messages = history_query.recall(memory.db, state.session_id, query, limit, turn)
+        if len(results) == limit:
+            return results
     if state.scope != 'session':
         path = shared_path(state.scope, root, cwd)
         if path.is_file():
@@ -157,6 +175,9 @@ def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Pa
                 for row in shared.search(query, limit, automatic=True):
                     results.append(dict(record(row, query), scope=state.scope))
     for row in memory.search(query, limit, automatic=True):
+        # Never reintroduce an excluded, changed or duplicate event via its journal row.
+        if row['id'] in indexed_messages or (row['role'] == 'user' and turn and row['turn_id'] == turn):
+            continue
         results.append(record(row, query))
     if not results and re.search(r'上次.{0,4}(做了|说了|聊了)|继续上次|where did we leave off', query, re.I):
         results = [record(row) for row in memory.recent(limit) if row['body'] != query]
@@ -173,10 +194,14 @@ def _context(state: SessionState, memory: Memory, items: list[dict], previous: d
     signature = sha256(rules.encode()).hexdigest()
     if signature == previous.get('rules'):
         rules = ''
-    if len(rules.encode()) > MAX_BYTES:
-        rules = rules.encode()[:MAX_BYTES-4].decode(errors='ignore') + '…'
-    budget = min(MAX_BYTES, memory.meta.get('remaining', MAX_BYTES * 4) // 4)
-    available = budget - len(rules.encode()) - len(HISTORY_HEADER) - 2
+    budget = _budget(memory)
+    if len(rules.encode()) > budget:
+        # Never split a rule or let lower-priority evidence displace it.
+        while len(lines) > 1 and len('\n'.join(lines).encode()) > budget:
+            lines.pop()
+        previous.setdefault('items', [])
+        return '\n'.join(lines) if len(lines) > 1 else ''
+    available = budget - len(rules.encode()) - len(HISTORY_HEADER.encode()) - 2
     excerpts = []
     delivered = []
     for item in items:
@@ -256,6 +281,7 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
             memory.meta['compacting'] = True
             memory.snapshot('precompact', policy.keep_replies)
             return {}
+        pending_handoff = name == 'UserPromptSubmit' and memory.meta.get('handoff_state') == 'requested'
         items = []
         if name == 'SessionStart':
             source = event.get('source')
@@ -272,18 +298,20 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
                 items = memory.restore(key)
         elif name == 'UserPromptSubmit':
             query = event.get('prompt') or ''
-            if state.recall:
+            if state.recall and not pending_handoff:
                 memory.meta['queries'] = memory.meta.get('queries', 0) + 1
                 if 'restore' in memory.meta:
                     items = memory.restore(memory.meta.pop('restore'))
                 else:
-                    items = _recall(memory, state, query, root, Path(event.get('cwd') or Path.cwd()))
+                    items = _recall(memory, state, query, root, Path(event.get('cwd') or Path.cwd()), turn)
             memory.add('user', query, turn)
-        context = _context(state, memory, items, previous)
-        if name == 'UserPromptSubmit' and memory.meta.get('handoff_state') == 'requested':
+        # Leave the handoff prompt its own budget. Don't mark excerpts as delivered.
+        if pending_handoff:
             notice = ('当前会话已请求交接。请先输出带有 SESSION_HANDOFF 标记的最终交接回复，'
                       '不要继续执行新的业务工作。')
-            context = f"{notice}\n{context}" if context else notice
+            context = notice
+        else:
+            context = _context(state, memory, items, previous)
         if name == 'SessionStart':
             memory.meta['injected'] = previous
     if context:
