@@ -1,6 +1,6 @@
 # Codex Session Controls 历史原文召回与跨会话交接实施指南
 
-> 前七阶段已实现 JSONL 事件采集、本会话查询、自然语言召回、逐项授权的跨会话继承、可选归档、只读 MCP 工具和离线基准。当前可用命令见 [README](../README.md)。
+> 前七阶段已实现 JSONL 事件采集、本会话查询、自然语言召回、逐项授权的跨会话继承、可选归档、只读 MCP 工具和离线基准。日常使用请查看[中文首页](../README.zh-CN.md)和[历史查询指南](history.md)。
 
 ## 1. 目标与边界
 
@@ -15,14 +15,7 @@
 
 ## 2. 从现有实现出发
 
-早期参考实现的摘要和召回共用会话内编号，默认按当前对话分支检索。`scope: all` 覆盖同一会话的其他分支。跨会话继承由本项目单独设计。
-
-| 参考实现（相对项目根目录） | 借鉴的做法 |
-|---|---|
-| `src/core/global-indices.ts`、`src/core/load-messages.ts` | 编号规则统一，筛选、分页、生成摘要都不重新编号 |
-| `src/core/search-entries.ts`、`src/core/lineage.ts` | 关键词排序、中文双字组合、区分当前分支与其他分支 |
-| `src/core/recall-run.ts`、`src/core/drill-down.ts` | 按编号展开、按范围浏览、配对工具结果、查看当时记录的文件内容 |
-| `src/tools/recall.ts` | 模型可以主动查询，返回有限结果和下一步读取提示 |
+早期版本只能检索用户问题和助手最终回复。添加工具事件后，查询、分页和摘要共用稳定的会话内事件编号。每个查询默认只覆盖当前会话，跨会话查询需要单独授权。
 
 | 当前入口 | 当前行为与兼容要求 |
 |---|---|
@@ -31,8 +24,6 @@
 | [lifecycle.py](../codex_session_controls/lifecycle.py) 的 `_recall`、`_context`、`_usage_trigger` | 保留自动召回、注入预算、交接触发口径。工具调用次数不能视为已完成会话轮次 |
 | [commands.py](../codex_session_controls/commands.py)、[cli.py](../codex_session_controls/cli.py) | 保留 `memory`、`recall`、`scope`、`handoff` 的现有语义，新增独立查询入口 |
 | [handoff.py](../codex_session_controls/handoff.py)、[memory.py](../codex_session_controls/memory.py) 的 `handoff_material` | 在现有 11 节交接格式内加入可核对引用，兼容无引用的历史交接稿和恢复流程 |
-
-前期用合成会话验证过参考实现的中文检索、分支过滤、分支回退提示、工具结果配对、长结果展开、文件追踪和历史内容读取。第一阶段开始前，相似输入在项目中只搜到用户问题和最终回复。
 
 ## 3. 推荐架构与数据流
 
@@ -155,7 +146,7 @@ python3 -B -m unittest discover -s tests -v
 
 ### 第二阶段的实现和验证
 
-[history_query.py](../codex_session_controls/history_query.py) 通过只读 SQLite 连接访问当前会话的索引。CLI 和 Hook 共用 `history` 子命令，详见 [README](../README.md#local-history-queries)。查询不主动同步，也不扩展共享备注范围。第二阶段只接受当前会话数字编号，第四阶段增加完整会话引用。
+[history_query.py](../codex_session_controls/history_query.py) 通过只读 SQLite 连接访问当前会话的索引。CLI 和 Hook 共用 `history` 子命令，详见[本地历史查询](history.md#local-history-queries)。查询不主动同步，也不扩展共享备注范围。第二阶段只接受当前会话数字编号，第四阶段增加完整会话引用。
 
 - 每次查询核对当前来源文件、首个会话头、索引区间和整行摘要。文件变化或缺失时返回来源状态，不用磁盘上的项目文件补全原文。旧版无会话头的日志只能核对会话库、文件身份和对应行。
 - 脱敏在分页和预览之前进行。搜索在内存中为已验证的脱敏文本创建临时 FTS5 索引，缺少 FTS5 时回退扫描。每次搜索仍需读取候选记录，大会话的性能优化留待基准测试。

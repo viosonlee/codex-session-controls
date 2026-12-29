@@ -1,0 +1,243 @@
+# Session handoff
+
+[Home](../README.md) · [中文首页](../README.zh-CN.md) · [Commands](commands.md) · [History access](history.md#authorizing-a-handoff)
+
+A handoff is a copyable `SESSION_HANDOFF` message for continuing a task in a
+fresh conversation. You decide what to share and where to paste it. A
+handoff does not open a new thread or grant access to history.
+
+## Try a one-time handoff
+
+1. Send `:cs handoff status`. Check the current state before changing it.
+2. Use `:cs handoff now` to queue a handoff. This works even when automatic
+   handoff is off. It preserves the automatic switch.
+3. Send a normal prompt, for example, “Finish the current check and report
+   what remains.” At the reply boundary the hook requests a handoff.
+4. Review the final message for accuracy and sensitive information. Use
+   `:cs handoff show` to retrieve a copyable version. Paste it in the new
+   conversation and tell Codex what to do next.
+
+## Read the state
+
+The effective switch and the progress of a handoff are separate fields in
+`:cs handoff status`. For example, `handoff: on` with `state: idle` means
+monitoring is active and no handoff has been requested yet.
+
+| State | Meaning | Next step |
+| --- | --- | --- |
+| `idle` | No request in progress | Continue working or inspect a preview with `:cs handoff show`. |
+| `armed` | A one-time request is queued | Finish the next normal reply. |
+| `requested` | The hook has requested a final message | Let the response finish. A retry uses the same saved evidence. |
+| `delivered` | The final message passed validation and was saved | Review the output before sharing it. |
+| `manual_required` or `failed` | The automatic cycle stopped | Check the error, use `:cs handoff show` and inspect the draft when available. |
+
+## Automatic mode
+
+New sessions start in `auto` mode with no model prefix. Automatic handoff
+stays off until you set a prefix that matches the model or turn it on manually.
+Choose the scope you want and send one command at a time.
+
+| Scope | Set a prefix | Clear it |
+| --- | --- | --- |
+| This session | `:cs handoff config model-prefix demo-` | `:cs handoff config model-prefix ""` |
+| New sessions | `:cs default handoff model-prefix demo-` | `:cs default handoff model-prefix ""` |
+
+The prefix matches the start of the model name, including case. For example,
+`demo-` matches `demo-large` and leaves `Demo-large` and `other/demo-large` off.
+The provider has no effect. Use a printable prefix without whitespace. The
+prefix is saved in plain text and shown in status output. Keep sensitive
+values out of it.
+
+- **This session.** In automatic mode, changing the prefix checks the model
+  immediately. Manual `:cs handoff on` and `:cs handoff off` stay in effect
+  until `:cs handoff auto` clears the override. Check `:cs handoff status`
+  for the effective switch, mode, prefix, model and match.
+- **New sessions.** Setting or clearing the default prefix selects automatic
+  mode for future sessions. Check `:cs default` to see the rule. Saved sessions
+  keep their settings. Older sessions with a manual switch keep that switch.
+  If you used a development version with a built-in prefix, set a prefix for
+  each existing automatic session you want to keep using.
+- **Model changes.** The hook prefers the event's `model`. When it is missing,
+  the hook checks new local `turn_context` records and uses the last known
+  model while its cache is valid. A new session with an unknown model starts
+  off. A queued or requested handoff can finish before a rule change takes
+  effect. Changing the model or prefix never restarts a completed or failed
+  handoff.
+
+Manual `on` starts a new attempt cycle. Manual `off` cancels an armed or
+requested handoff. Check status first. Repeating `on` while a handoff is
+underway can discard its pending state.
+
+## Budgets
+
+The first limit reached can trigger a request. Default cutoffs are the
+thresholds minus their reserves. The token calculation also uses the
+smaller of the configured threshold and the reported model window.
+
+| Measure | Threshold | Reserve | Usual trigger |
+| --- | ---: | ---: | ---: |
+| Context tokens | 250,000 | 12,000 | 238,000 |
+| Completed turns | 90 | 1 | 89 |
+| Estimated model requests | 100 | 10 | 90 |
+
+For example, a context window of 200,000 tokens brings the token trigger
+down to 188,000 with the default reserve. The minimum token cutoff is one.
+If a turn ID is unavailable, status can show a fallback estimate from
+assistant messages. Missing usage is reported as `unknown`.
+
+Send each line separately. These examples set the built-in values.
+
+```text
+:cs handoff config token 250000 turn 90 reserve-tokens 12000 reserve-turns 1 attempts 1
+:cs handoff config request 100 reserve-requests 10
+```
+
+Thresholds and attempts are positive integers. Each reserve can be zero
+and must be smaller than its threshold. The command checks the proposed
+values together with unchanged settings before saving. For example,
+`:cs handoff config turn 90` updates only the turn threshold. It preserves
+the current mode and turn count. Lowering a cutoff below current usage can
+cause a request on the next eligible `Stop`.
+
+### How usage is counted
+
+- With automatic handoff enabled, `PostToolUse` checks incremental usage during
+  long turns. The first token crossing is remembered even when a later sample
+  drops below the cutoff in the same batch or after compaction. The next
+  eligible `Stop` requests a handoff using the latest work. Tool calls do
+  not count as completed turns. `handoff status` shows the pending token
+  value, latest hook and draft path. Turning handoff off or resetting clears
+  the pending crossing. When a unique rollout is available, enabling handoff
+  uses its latest usage and skips older peaks. Pausing local recording with
+  `:cs off` leaves handoff monitoring active if it was enabled.
+- One long turn can involve many model requests. The default request budget
+  is 100 with 10 reserved for wrapping up. At 90 estimated requests the next
+  tool completion saves a masked recovery draft when evidence is available
+  and sends a one-time instruction to finish the current reply. When the
+  latest request has a unique history event, an in-progress draft can cite
+  up to three recent tool pairs from that attempt by event number. The next
+  eligible `Stop` refreshes the draft and requests the formal handoff. A
+  reply that reaches the cutoff without tool use also gets this protection.
+  The request, turn and token limits work independently. The first one
+  reached can trigger the handoff.
+- `:cs handoff status` shows the estimated request count and the distance
+  to the local trigger. The meter pairs local response IDs with cumulative
+  token totals. A reused ID with a new total counts as another request.
+  Unpaired cumulative totals count once, even in mixed logs. Replayed
+  samples and identifiable parent-session echoes are excluded. Missing
+  evidence is shown as `unknown`.
+  Usage before enabling is counted when available. Compaction, re-enabling
+  and `:cs handoff reset` do not replenish the provider's session budget.
+  After a reset, the request guard waits for a new response to trigger again.
+  Local usage records can lag or omit failed requests. The provider may
+  count differently, and a client can ignore the wrap-up instruction.
+  Increase `reserve-requests` for more margin. If a continuation fails,
+  check the draft path in `:cs handoff status` or use `:cs handoff show`.
+
+## Drafts and recovery
+
+All paths are relative to the [state directory](../SECURITY.md#local-files).
+
+| Path | Contents |
+| --- | --- |
+| `handoffs/drafts/<session-id>.md` | Latest local recovery draft, if available |
+| `handoffs/<session-id>.md` | Validated final handoff |
+| `handoffs/history/<session-id>/` | Previous finals replaced by later deliveries |
+
+- When there is work to recover, the first tool check over the cutoff saves
+  a masked Markdown draft under `handoffs/drafts/<session-id>.md`. With
+  a threshold still pending, the next tool check can replace a missing
+  draft without repeating the warning. A queued `:cs handoff now` keeps
+  request monitoring active through the next normal reply, including
+  when automatic handoff is off. It keeps the manual trigger and leaves
+  the automatic setting unchanged. With automatic handoff enabled,
+  `PreCompact`, `Interrupt` and `SessionEnd` also
+  save a draft below the cutoff. A compact restart can recover a missed
+  checkpoint. These events never block the task, consume a model attempt or
+  replace a validated handoff. A draft records local evidence and may omit
+  unfinished work. Review it before sharing. A forced process kill may skip
+  shutdown hooks. The latest draft remains on disk until the next draft
+  replaces it, including across a reset.
+- Handoff evidence is masked before keyword extraction and export. Masking
+  is best effort. The original journal, rules and previously written files
+  remain unchanged.
+  For older redaction versions, keywords are rebuilt from surviving masked
+  messages only. Use `:cs handoff show` for a fresh copy instead of reusing
+  an old reply that may contain keywords whose source was trimmed.
+
+### Validation and retries
+
+- The first eligible `Stop` near a limit returns a continuation instruction.
+  The next `Stop` checks unique markers, the title, 11 ordered sections,
+  three progress subsections, nonempty content and the frozen recall
+  settings and session ID.
+  It saves a valid reply without blocking again in the same epoch. Recall
+  commands and a fenced startup prompt are optional.
+  Explicit recall switches, modes, scopes and old session IDs must agree with
+  the frozen settings. Keyword lists and quoted notes cannot supply them.
+  `:cs handoff show` checks the saved reply against the file's own masked
+  evidence and the journal's request identity. This preserves the final
+  reply even when the database loses its evidence. If the file is missing,
+  outdated, damaged or conflicts with intact frozen data, recovery uses the
+  frozen database copy, then the current period's local history.
+- `attempts` caps the total requests for one handoff, including the first
+  (default 1). With `attempts 3`, a missing or invalid reply can trigger up
+  to two more requests using the same frozen evidence. A valid reply ends
+  the cycle. Retries require the same turn that requested the handoff. A
+  competing active Stop hook cannot start a new request.
+  Damaged or stale evidence, prompt overflow and save failures go directly
+  to manual recovery.
+- If automatic handoff cannot finish, the hook explains why and suggests
+  `:cs handoff show`. `:cs handoff status` shows the failure code and a safe
+  description. Raw replies and filesystem exceptions stay out of the error
+  message. A new request, manual enable, reset or successful delivery clears it.
+- The complete `Stop` handoff prompt, including reset instructions and JSON,
+  is limited to 7,500 UTF-8 bytes. When trimming the model's copy, the tool
+  removes duplicate history, shared notes, older messages and keywords
+  before highlights.
+  If pinned rules, recall settings and essential evidence still cannot fit,
+  the hook requests manual recovery with `:cs handoff show` instead of blocking
+  or shortening rules. The frozen local evidence is unchanged.
+
+## Reset and retention
+
+- `:cs handoff status` shows both `epoch turns` (turns since the last reset
+  against the trigger cutoff, normally 89) and `session turns` (the cumulative
+  total). `:cs handoff reset` syncs available history before setting the new
+  turn and message baselines. Until there is new work, `:cs handoff show`
+  reports an empty period. Previews, manual and automatic handoffs use only
+  work recorded since the latest reset, including the first new goal and
+  any new decisions or pending work. Turning handoff off and back on preserves
+  both baselines. For sessions reset with an older version, run reset once
+  after upgrading to establish the message boundary.
+- Reset cancels the pending request but keeps messages, snapshots, ordinary
+  recall, pinned rules and the previous recovery file. The file is not shown
+  again after reset and is replaced on the next successful delivery. Late
+  messages with a known prior turn ID or a pre-reset timestamp are excluded
+  from handoff evidence. Reset does not clear Codex's own context.
+- Handoffs retain readable summaries. Where local evidence maps uniquely
+  to indexed events, the Recall section must include the frozen
+  `history_refs`, including up to three recent tool pairs from the progress
+  reply's turn and attempt. References alone cannot verify an outcome.
+  Older handoffs without references remain readable. Handoffs for shared
+  notes include commands to select the scope and recall mode. After reset,
+  shared notes remain searchable but are not automatically copied into the
+  handoff, since they belong to a separate history.
+
+## Natural-language handoff controls (Codex Skill)
+
+Open this checkout in Codex and select [codex-session-handoff](../.agents/skills/codex-session-handoff/SKILL.md)
+from `/skills` or invoke it explicitly with a prompt like one of these.
+
+```text
+$codex-session-handoff 当前自动交接开启了吗？还剩多少轮？
+$codex-session-handoff 恢复按模型名称自动判断是否开启交接。
+$codex-session-handoff 开启自动交接，上限设为 20 万 Token、80 轮，预留 15000 Token。
+$codex-session-handoff 只请求一次交接，不改变自动开关。
+```
+
+The skill previews changes, asks for confirmation unless explicitly waived,
+and verifies the result with the current thread's CLI. It does not enable hooks
+or change defaults. Without a usable CLI or thread ID, it suggests manual
+`:cs` commands. To use it across projects, copy the skill directory into
+`~/.agents/skills/` and make `codex-session-controls` available on PATH.

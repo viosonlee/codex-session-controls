@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Added the [MIT License](LICENSE) to the source and Python distributions.
+- Automatic handoff now uses a configurable, case-sensitive model prefix
+  across providers. The built-in prefix is empty, so automatic handoff starts
+  off. Set `:cs handoff config model-prefix demo-` for this session or
+  `:cs default handoff model-prefix demo-` for new sessions. Existing manual
+  switches are preserved. Users of the earlier development rule must set
+  their own prefix.
+- Handoff status shows the mode, model and prefix match. Hooks check new
+  local rollout records when the event omits the model. Switching models
+  preserves pending requests, saved handoffs and recovery evidence.
 - Added natural-language history grants and revocations for a named
   session. The history recall skill can request confirmation before
   reading a predecessor. MCP history tools remain read-only.
@@ -21,8 +31,8 @@
 Run `python3 -m codex_session_controls.cli install` from the updated checkout.
 Review the seven handlers in `/hooks`, including PostToolUse, Interrupt and
 SessionEnd. Use `:cs` for commands. The former `:vcc` prefix now passes
-through as ordinary prompt text. Automatic handoff and archiving remain
-off by default. Enable handoff for the current session with `:cs handoff on`.
+through as ordinary prompt text. In 0.3.0, automatic handoff and archiving
+were off by default. Enable handoff for the current session with `:cs handoff on`.
 
 ### Changes
 

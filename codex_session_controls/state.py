@@ -13,6 +13,8 @@ try:
 except ImportError:
     fcntl = None
 
+from .redaction import redact
+
 SCHEMA = 4
 DEFAULT_KEEP = 20
 DEFAULT_REPLIES = 75
@@ -25,6 +27,13 @@ DEFAULT_HANDOFF_RESERVE_TURNS = 1
 DEFAULT_HANDOFF_MAX_ATTEMPTS = 1
 DEFAULT_HANDOFF_REQUEST_THRESHOLD = 100
 DEFAULT_HANDOFF_RESERVE_REQUESTS = 10
+
+
+def valid_model_prefix(value: object) -> bool:
+    """An empty string clears the rule. Never save a recognized secret as a prefix."""
+    return (isinstance(value, str) and value.isprintable()
+            and not any(ch.isspace() for ch in value) and redact(value) == value)
+
 
 @dataclass
 class Compression:
@@ -46,6 +55,9 @@ class HandoffPolicy:
     max_attempts: int = DEFAULT_HANDOFF_MAX_ATTEMPTS
     request_threshold: int = DEFAULT_HANDOFF_REQUEST_THRESHOLD
     reserve_requests: int = DEFAULT_HANDOFF_RESERVE_REQUESTS
+    # An explicit handoff on/off overrides the model rule for this session.
+    mode: str = "auto"
+    model_prefix: str = ""
 
     def reserve_error(self) -> str | None:
         errors = []
@@ -188,7 +200,7 @@ def _bool(value: Any, default_value: bool) -> bool:
 def _percent(value: Any, default_value: int) -> int:
     return min(_positive_int(value, default_value), 100)
 
-def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
+def _normalize(raw: dict[str, Any], session_id: str, *, defaults: bool = False) -> SessionState:
     compression_raw = raw.get("compression")
     if not isinstance(compression_raw, dict):
         compression_raw = {}
@@ -205,10 +217,25 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
     if not isinstance(handoff_raw, dict):
         handoff_raw = {}
     handoff_enabled = _bool(handoff_raw.get("enabled"), False)
-    if raw.get('schema', 0) < 4:
+    raw_schema = _positive_int(raw.get('schema'), 0)
+    if raw_schema < 4:
+        handoff_enabled = False
+    handoff_mode = handoff_raw.get("mode")
+    if handoff_mode not in ("auto", "manual"):
+        # Legacy session files cannot distinguish a deliberate off from the
+        # old default. Preserve both switch positions. A defaults file with
+        # the old built-in off value still lets new sessions follow the model.
+        handoff_mode = "auto" if defaults and not handoff_enabled else "manual"
+    model_prefix = handoff_raw.get("model_prefix", "")
+    if not valid_model_prefix(model_prefix):
+        model_prefix = ""
+    if handoff_mode == "auto" and (defaults or not model_prefix):
+        # A cached match is only meaningful within a session with a configured rule.
         handoff_enabled = False
     handoff = HandoffPolicy(
         enabled=handoff_enabled,
+        mode=handoff_mode,
+        model_prefix=model_prefix,
         token_threshold=_positive_int(handoff_raw.get("token_threshold"), DEFAULT_HANDOFF_TOKEN_THRESHOLD),
         turn_threshold=_positive_int(handoff_raw.get("turn_threshold"), DEFAULT_HANDOFF_TURN_THRESHOLD),
         reserve_tokens=_nonnegative_int(handoff_raw.get("reserve_tokens"), DEFAULT_HANDOFF_RESERVE_TOKENS),
@@ -254,7 +281,7 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
     )
 
 def load_defaults(root: Path | None = None) -> dict[str, Any]:
-    state = _normalize(_read_json(defaults_path(root)) or _default_dict(), "defaults")
+    state = _normalize(_read_json(defaults_path(root)) or _default_dict(), "defaults", defaults=True)
     return {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
             "recall_mode": state.recall_mode, "scope": state.scope,
             "handoff": asdict(state.handoff), "archive": asdict(state.archive), "rules": []}
@@ -311,7 +338,7 @@ def save_defaults(change: Callable[[dict[str, Any]], None], root: Path | None = 
     with locked_file(defaults_path(root)):
         base = load_defaults(root)
         change(base)
-        state = _normalize(base, "defaults")
+        state = _normalize(base, "defaults", defaults=True)
         result = {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
                   "recall_mode": state.recall_mode, "scope": state.scope,
                   "handoff": asdict(state.handoff), "archive": asdict(state.archive), "rules": []}

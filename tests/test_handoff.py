@@ -144,7 +144,8 @@ class HandoffTests(unittest.TestCase):
 
     def policy(self, **changes):
         def change(state):
-            values = {**state.handoff.__dict__, 'enabled': True, **changes}
+            # These threshold tests explicitly enable handoff without a model.
+            values = {**state.handoff.__dict__, 'mode': 'manual', 'enabled': True, **changes}
             state.handoff = HandoffPolicy(**values)
         update_state('sid', change, self.root)
 

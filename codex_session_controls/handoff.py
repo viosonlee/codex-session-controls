@@ -64,6 +64,13 @@ def handoff_error_message(code: str | None, section: str | None = None, *, inclu
     return f"{code}: {message}" if include_code else message
 
 
+def clear_handoff_checkpoints(meta: dict) -> None:
+    for key in ('handoff_pending_tokens', 'handoff_request_notified', 'handoff_draft_path', 'handoff_draft_at',
+                'handoff_draft_event', 'handoff_draft_error', 'handoff_draft_for_threshold',
+                'handoff_draft_for_tokens', 'handoff_deferred_enabled'):
+        meta.pop(key, None)
+
+
 def clear_handoff_error(meta: dict) -> None:
     for key in ("handoff_error", "handoff_error_code", "handoff_error_section"):
         meta.pop(key, None)

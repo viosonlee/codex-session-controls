@@ -45,7 +45,8 @@ def dispatch(event: dict) -> dict:
         if args is None:
             return handle(dict(event, session_id=sid), session_controls_home())
         message = execute_command(sid, args, session_controls_home(), cwd=Path(event.get('cwd') or Path.cwd()),
-                                  transcript_path=event.get('transcript_path'))
+                                  transcript_path=event.get('transcript_path'), model=event.get('model'),
+                                  turn_id=event.get('turn_id') or '')
         if consent:
             if action == 'grant':
                 message = (f'已授权当前会话读取会话 {source} 的已索引历史及后续追加记录。'

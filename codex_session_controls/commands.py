@@ -7,8 +7,9 @@ import json
 import shlex
 from pathlib import Path
 from . import memory_commands
-from .handoff import (clear_handoff_error, handoff_error_message, has_handoff_draft, read_handoff,
-                      render_deterministic_handoff)
+from .handoff import (clear_handoff_checkpoints, clear_handoff_error, handoff_error_message,
+                      has_handoff_draft, read_handoff, render_deterministic_handoff)
+from .lifecycle import apply_handoff_model
 from .memory import Memory, journal
 
 from .state import (
@@ -27,10 +28,11 @@ from .state import (
     session_path,
     update_state,
     utc_now,
+    valid_model_prefix,
 )
 
 from .update import UpdateError, update_project
-from .transcript import find_rollout, resume_recording, sync, sync_usage
+from .transcript import cached_model, find_rollout, model_rollout, resume_recording, sync, sync_usage
 
 COMMAND_RE = re.compile(r"^\s*[:/!]cs(?=\s|$)", re.IGNORECASE)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +60,12 @@ def _integer(value: str, name: str, minimum: int = 1, maximum: int | None = None
 
 def _nonnegative(value: str, name: str) -> int:
     return _integer(value, name, 0)
+
+
+def _model_prefix(value: str) -> str:
+    if not valid_model_prefix(value):
+        raise CommandError('model-prefix must be printable and contain no whitespace or credentials')
+    return value
 
 
 def _policy_from_tokens(tokens: list[str], current: Compression | None = None) -> Compression:
@@ -132,6 +140,7 @@ def format_status(state: SessionState, *, prefix: str = "") -> str:
         f"{prefix}recall: {state.recall_mode if state.recall else 'off'}; scope: {state.scope}",
         f"{prefix}archive: {'on' if state.archive.enabled else 'off'}",
         f"{prefix}handoff: {'on' if state.handoff.enabled else 'off'}; token threshold: {state.handoff.token_threshold}; turn threshold: {state.handoff.turn_threshold}",
+        f"{prefix}handoff mode: {state.handoff.mode} (model prefix: {state.handoff.model_prefix or 'unset'})",
         f"{prefix}handoff reserve: {state.handoff.reserve_tokens} tokens; {state.handoff.reserve_turns} turns",
         f"{prefix}handoff request threshold: {state.handoff.request_threshold}; reserve: {state.handoff.reserve_requests}",
         f"{prefix}rules: {len(state.rules)}/{DEFAULT_RULE_LIMIT}",
@@ -147,9 +156,11 @@ def _format_defaults(root: Path | None) -> str:
     raw = load_defaults(root)
     compression = Compression(**raw["compression"])
     handoff = HandoffPolicy(**raw.get("handoff", {}))
+    selection = f"auto (model prefix: {handoff.model_prefix or 'unset'})" if handoff.mode == 'auto' else (
+        'on' if handoff.enabled else 'off')
     return (f"defaults: snapshots {_format_compression(compression)}; recall "
             f"{raw['recall_mode'] if raw['recall'] else 'off'}; handoff "
-            f"{'on' if handoff.enabled else 'off'} ({handoff.token_threshold} tokens/{handoff.turn_threshold} turns); archive "
+            f"{selection} ({handoff.token_threshold} tokens/{handoff.turn_threshold} turns); archive "
             f"{'on' if raw.get('archive', {}).get('enabled') else 'off'}")
 
 
@@ -219,6 +230,10 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
     def change(value: dict) -> None:
         if tokens[0] == 'recall':
             value.update(_recall_settings(tokens[1:]))
+        elif tokens[0] == 'handoff':
+            if len(tokens) != 3 or tokens[1] != 'model-prefix':
+                raise CommandError('usage: default handoff model-prefix PREFIX (use "" to clear)')
+            value['handoff'].update(mode='auto', enabled=False, model_prefix=_model_prefix(tokens[2]))
         else:
             current = Compression(**value['compression'])
             policy = ['replies', *tokens[1:]] if tokens[0] == 'on' else tokens
@@ -277,8 +292,14 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
     if 'handoff_pending_tokens' in meta:
         remaining = 0
     output = meta.get('handoff_output_path') if meta.get('handoff_state') == 'delivered' else None
+    model, matches = cached_model(meta, state.handoff.model_prefix) or (None, None)
+    match = 'unknown' if matches is None else ('yes' if matches else 'no')
     lines = [
         f"handoff: {'on' if state.handoff.enabled else 'off'}",
+        f"handoff mode: {state.handoff.mode}",
+        f"model prefix: {state.handoff.model_prefix or 'unset'}",
+        f"model: {model or 'unknown'}",
+        f"automatic match: {match}",
         f"token threshold: {state.handoff.token_threshold}",
         f"turn threshold: {state.handoff.turn_threshold}",
         f"reserve tokens: {state.handoff.reserve_tokens}",
@@ -318,17 +339,26 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
 
 
 def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
-                     cwd: Path | None, transcript_path: str | None) -> str:
+                     cwd: Path | None, transcript_path: str | None, model: object, turn_id: str) -> str:
+    def recheck_model(memory: Memory, state: SessionState) -> None:
+        rollout = model_rollout(memory.meta, transcript_path) or find_rollout(session_id)
+        prior = memory.is_prior_handoff_turn(turn_id)
+        apply_handoff_model(memory, state, model=None if prior else model, transcript_path=rollout,
+                            turn_id='' if prior else turn_id, restore=True)
+
     action = tokens[0].lower() if tokens else 'status'
     if action == 'config':
         if len(tokens) < 3 or len(tokens[1:]) % 2:
-            raise CommandError('usage: handoff config token N turn N request N reserve-tokens N reserve-turns N reserve-requests N attempts N')
+            raise CommandError('usage: handoff config model-prefix PREFIX token N turn N request N reserve-tokens N reserve-turns N reserve-requests N attempts N')
         names = {'token': 'token_threshold', 'turn': 'turn_threshold',
                  'reserve-tokens': 'reserve_tokens', 'reserve-turns': 'reserve_turns',
                  'request': 'request_threshold', 'reserve-requests': 'reserve_requests',
                  'attempts': 'max_attempts'}
         updated = {}
         for name, raw in zip(tokens[1::2], tokens[2::2]):
+            if name == 'model-prefix':
+                updated['model_prefix'] = _model_prefix(raw)
+                continue
             if name not in names:
                 raise CommandError(f'unknown handoff setting: {name}')
             minimum = 0 if name.startswith('reserve-') else 1
@@ -344,10 +374,12 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             if policy.token_cutoff(None) != state.handoff.token_cutoff(None):
                 memory.meta.pop('handoff_draft_for_tokens', None)
             state.handoff = policy
+            if 'model_prefix' in updated:
+                recheck_model(memory, state)
             save_state(state, root)
             return _handoff_status(state, memory)
-    if len(tokens) != 1 or action not in {'status', 'on', 'off', 'now', 'show', 'reset'}:
-        raise CommandError('usage: handoff status|config|on|off|now|show|reset')
+    if len(tokens) != 1 or action not in {'status', 'on', 'off', 'auto', 'now', 'show', 'reset'}:
+        raise CommandError('usage: handoff status|config|on|off|auto|now|show|reset')
     # Use the same lock order as ordinary hooks. Sync, baseline and the returned
     # status must refer to the same journal transaction.
     with locked_file(session_path(session_id, root)), journal(session_id, root) as memory:
@@ -358,11 +390,11 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
         if action in {'on', 'now', 'reset'}:
             clear_handoff_error(meta)
         if action in {'on', 'off', 'reset'} or (action == 'now' and meta['handoff_state'] not in {'idle', 'armed'}):
-            for key in ('handoff_pending_tokens', 'handoff_request_notified', 'handoff_draft_path', 'handoff_draft_at',
-                        'handoff_draft_event', 'handoff_draft_error', 'handoff_draft_for_threshold',
-                        'handoff_draft_for_tokens'):
-                meta.pop(key, None)
+            clear_handoff_checkpoints(meta)
         if action in {'on', 'off'}:
+            state.handoff.mode = 'manual'
+            if model and not memory.is_prior_handoff_turn(turn_id):
+                apply_handoff_model(memory, state, model=model, transcript_path=transcript_path, turn_id=turn_id)
             if action == 'on':
                 # Catch up to the enable boundary without latching earlier peaks.
                 rollout = transcript_path or meta.get('cursor', {}).get('path') or find_rollout(session_id)
@@ -374,7 +406,12 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                 meta.update(handoff_epoch=int(meta['handoff_epoch']) + 1, handoff_state='idle',
                             handoff_attempts=0, handoff_token_rearm_pending=False)
             elif meta['handoff_state'] in {'requested', 'armed'}:
-                meta.update(handoff_state='idle')
+                # A cancelled attempt must not exhaust a later automatic cycle.
+                meta.update(handoff_state='idle', handoff_attempts=0, handoff_trigger=None)
+        elif action == 'auto':
+            state.handoff.mode = 'auto'
+            recheck_model(memory, state)
+            save_state(state, root)
         elif action == 'now':
             meta.update(handoff_state='armed', handoff_trigger='manual', handoff_attempts=0)
         elif action == 'reset':
@@ -414,7 +451,8 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
 
 
 def execute_command(session_id: str, argline: str, root: Path | None = None, *,
-                    cwd: Path | None = None, transcript_path: str | None = None) -> str:
+                    cwd: Path | None = None, transcript_path: str | None = None,
+                    model: object = None, turn_id: str = '') -> str:
     try:
         tokens = shlex.split(argline, posix=True) if argline.strip() else ["status"]
     except ValueError as exc:
@@ -433,7 +471,10 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs hybrid N P [keep M] — use reply or context threshold",
             ":cs reset — restore defaults for this session",
             ":cs recall on|off|auto|passive|deep|last|stats",
-            ":cs handoff status|config|on|off|now|show|reset",
+            ":cs handoff status|config|on|off|auto|now|show|reset",
+            ":cs handoff auto — follow the case-sensitive model prefix (off when unset)",
+            ':cs handoff config model-prefix PREFIX — set this session’s prefix, use "" to clear',
+            ':cs default handoff model-prefix PREFIX — set the prefix for new sessions, use "" to clear',
             ":cs handoff config request 100 reserve-requests 10 — set the estimated model request budget",
             ":cs history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
             ":cs history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE",
@@ -466,7 +507,7 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
         return _default_command(tokens[1:], root)
     if action == 'handoff':
         return _handoff_command(session_id, tokens[1:], root or session_controls_home(),
-                                cwd=cwd, transcript_path=transcript_path)
+                                cwd=cwd, transcript_path=transcript_path, model=model, turn_id=turn_id)
     if action == "update":
         if len(tokens) > 2 or (len(tokens) == 2 and tokens[1] != "--check"):
             raise CommandError("usage: :cs update [--check]")

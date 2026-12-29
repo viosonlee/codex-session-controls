@@ -13,6 +13,7 @@ from typing import BinaryIO, Iterator
 from .history import History, Record
 from .handoff import observe_handoff_tokens
 from .memory import Memory, journal
+from .redaction import redact
 from .state import HandoffPolicy, codex_home, load_state
 
 
@@ -174,7 +175,7 @@ def _cursor(memory: Memory, stream: BinaryIO, path: Path, size: int, identity: s
     return cursor
 
 
-def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[Record]:
+def _entries(stream: BinaryIO, cursor: dict, session_id: str, *, model_only: bool = False) -> Iterator[Record]:
     # A legacy or paused cursor may be past the first session_meta. Only that
     # header identifies this file. Forks can contain additional parent headers.
     start = cursor['offset']
@@ -212,6 +213,11 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[Record
         end = stream.tell()
         offset = end - len(line)
         cursor['offset'] = end
+        # The independent model cursor needs neither message bodies nor the
+        # history prefix. Avoid decoding tool results on the PostToolUse path.
+        if (model_only and b'"session_meta"' not in line and b'\\u' not in line
+                and (offset < cursor.get('live_until', 0) or b'"turn_context"' not in line)):
+            continue
         checksum = sha256(line).hexdigest()
         prefix = cursor.get('prefix')
         if prefix is not None:
@@ -227,6 +233,113 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[Record
                 raise ValueError('transcript session mismatch')
             cursor['seen_meta'] = True
         yield Record(offset, end, checksum, entry, prefix)
+
+
+def _model_identity(value: object, prefix: str) -> tuple[str, bool] | None:
+    """Match the original name, but only retain a single masked, printable label."""
+    if isinstance(value, str) and value.isprintable() and value.strip():
+        return redact(value), bool(prefix) and value.startswith(prefix)
+    return None
+
+
+def cached_model(meta: dict, prefix: str) -> tuple[str, bool] | None:
+    identity = _model_identity(meta.get('model'), prefix)
+    if not identity or not prefix or '[REDACTED]' not in identity[0]:
+        return identity
+    # A masked portion cannot prove a match for a different rule. Reuse
+    # the original match only when it was made with this exact prefix.
+    name = identity[0]
+    visible = name.partition('[REDACTED]')[0]
+    same_match = (meta.get('handoff_auto_match') is True
+                  and meta.get('handoff_prefix_hash') == sha256(prefix.encode()).hexdigest())
+    return name, visible.startswith(prefix) or same_match
+
+
+def _local_context(memory: Memory, session_id: str, entry: dict, inherited: bool, turn_id: str) -> bool:
+    payload = entry['payload']
+    owners = [payload.get(key) for key in ('thread_id', 'session_id') if payload.get(key)]
+    if any(owner != session_id for owner in owners):
+        return False
+    turn = payload.get('turn_id')
+    if turn and (not isinstance(turn, str) or memory.is_prior_handoff_turn(turn)):
+        return False
+    if inherited and not owners and not (turn_id and turn == turn_id):
+        return False
+    # A delayed or previously partial context can have no turn ID. Use the
+    # same strict timestamp boundary as the journal's handoff evidence.
+    if 'handoff_material_baseline_id' in memory.meta and isinstance(entry.get('timestamp'), str):
+        if memory.db.execute('SELECT julianday(?) < julianday(?)', (
+                entry['timestamp'], memory.meta.get('handoff_epoch_started_at'))).fetchone()[0]:
+            return False
+    return True
+
+
+def model_rollout(meta: dict, path: str | Path | None) -> str | Path | None:
+    # Tool hooks can observe a newer rollout without moving the history cursor.
+    cursor = meta.get('model_cursor')
+    return path or (cursor.get('path') if isinstance(cursor, dict) else None) or meta.get('cursor', {}).get('path')
+
+
+def handoff_model(memory: Memory, session_id: str, path: str | Path | None,
+                  model: object, turn_id: str = '', *, prefix: str) -> tuple[str, bool] | None:
+    """Prefer the live model. Only newer, local turn contexts may supersede it."""
+    live = _model_identity(model, prefix)
+    cached = cached_model(memory.meta, prefix)
+    if not path:
+        if live:
+            # A session can start before Codex supplies a transcript path.
+            memory.meta['model_cursor'] = {}
+        return live or cached
+    path = Path(path).absolute()
+    previous = memory.meta.get('model_cursor')
+    cursor = previous.copy() if isinstance(previous, dict) else {}
+    if cursor.get('path', str(path)) != str(path):
+        cursor, cached = {}, None
+    try:
+        if not path.is_file():
+            if 'file' in cursor:
+                cached = None
+            memory.meta['model_cursor'] = {'path': str(path)}
+            return live or cached
+        with path.open('rb') as stream:
+            stat = os.fstat(stream.fileno())
+            identity = f'{stat.st_dev}:{stat.st_ino}'
+            offset = cursor.get('offset')
+            if (type(offset) is not int or cursor.get('file') != identity
+                    or not 0 <= offset <= stat.st_size or cursor.get('guard') != _guard(stream, offset)
+                    or (offset == stat.st_size and cursor.get('mtime_ns', stat.st_mtime_ns) != stat.st_mtime_ns)):
+                # A live event can precede creation of its first rollout.
+                if 'file' in cursor or previous is None:
+                    cached = None
+                cursor = {'file': identity, 'offset': 0}
+            elif offset and 'seen_meta' not in cursor:
+                # Earlier live-model cursors skipped the headers. Recover fork
+                # boundaries once without reapplying the older model names.
+                cursor.update(offset=0, live_until=offset)
+            # Even live events must retain fork boundaries for the next hook.
+            # A context that was already partial at that point is also older.
+            if live:
+                cursor['live_until'] = stat.st_size
+            for record in _entries(stream, cursor, session_id, model_only=True):
+                entry = record.entry
+                payload = entry['payload']
+                if entry.get('type') == 'session_meta':
+                    if payload.get('forked_from_id') or payload.get('id'):
+                        cursor['inherited'] = bool(payload.get('forked_from_id') or payload.get('id') != session_id)
+                elif (entry.get('type') == 'turn_context' and record.offset >= cursor.get('live_until', 0)
+                      and _local_context(memory, session_id, entry, cursor.get('inherited', False), turn_id)):
+                    cached = _model_identity(payload.get('model'), prefix) or cached
+            if cursor['offset'] >= cursor.get('live_until', 0):
+                cursor.pop('live_until', None)
+            cursor.update(path=str(path), mtime_ns=stat.st_mtime_ns)
+            cursor['guard'] = _guard(stream, cursor['offset'])
+            memory.meta['model_cursor'] = cursor
+            return live or cached
+    except (OSError, ValueError):
+        # A wrong owner or unreadable file supplies no identity. The live
+        # model and manual commands stay usable; sync still verifies ownership.
+        memory.meta.pop('model_cursor', None)
+        return live
 
 
 # A labelled local observation takes precedence over an inherited total.
@@ -307,7 +420,12 @@ def _metered_entries(memory: Memory, stream: BinaryIO, cursor: dict, session_id:
                      policy: HandoffPolicy | None, *, enabling: bool = False) -> Iterator[Record]:
     enabled = policy is not None and (policy.enabled or memory.meta['handoff_state'] == 'armed')
     if not (enabled or enabling):
-        memory.meta.pop('request_metered', None)
+        if memory.meta.pop('request_metered', None) == _REQUEST_METER_VERSION:
+            # Remember where counting stopped. A model switch back should only
+            # replay the disabled interval, even after many ordinary syncs.
+            pause = {key: cursor[key] for key in ('file', 'offset', 'seen_meta') if key in cursor}
+            pause['guard'] = _guard(stream, cursor['offset'])
+            memory.meta['request_pause'] = pause
         yield from _entries(stream, cursor, session_id)
         return
     version = memory.meta.get('request_metered')
@@ -326,15 +444,23 @@ def _metered_entries(memory: Memory, stream: BinaryIO, cursor: dict, session_id:
                           CASE response WHEN ? THEN ? WHEN ? THEN ? ELSE ? END''',
                        (b'', _FOREIGN, b'local', _LOCAL, _IDENTIFIED))
         db.execute('CREATE INDEX IF NOT EXISTS handoff_usage_by_id ON handoff_usage_links(response)')
-        if cursor['offset']:
+        paused = memory.meta.pop('request_pause', None)
+        replay = {'offset': 0}
+        if (version is None and isinstance(paused, dict) and paused.get('file') == cursor['file']
+                and type(paused.get('offset')) is int and 0 <= paused['offset'] <= cursor['offset']
+                and paused.get('guard') == _guard(stream, paused['offset'])):
+            replay = paused
+        if replay['offset'] < cursor['offset']:
             # A reset at the old meter's last observation must also cover
             # recovered samples in that same prefix.
             at_reset = (version is True and memory.meta.get('request_reset_at') ==
                         memory.meta.get('model_requests', 0))
-            for record in _entries(stream, {'offset': 0}, session_id):
+            for record in _entries(stream, replay, session_id):
                 if record.end_offset > cursor['offset']:
                     break
                 _count_response(memory, record, session_id)
+                if record.end_offset == cursor['offset']:
+                    break
             if at_reset:
                 memory.meta['request_reset_at'] = memory.meta.get('model_requests', 0)
         memory.meta['request_metered'] = _REQUEST_METER_VERSION

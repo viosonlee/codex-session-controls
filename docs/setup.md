@@ -1,0 +1,158 @@
+# Setup and troubleshooting
+
+[Home](../README.md) · [中文首页](../README.zh-CN.md) · [Commands](commands.md) · [Privacy](../SECURITY.md)
+
+## Choose how to run it
+
+| Environment | How to use the controls |
+| --- | --- |
+| Interactive Codex CLI (TUI) | Type `:cs help` in the prompt after installing and trusting the hooks. |
+| Desktop app or IDE extension | Try `:cs help` in a local session. The client needs to run `UserPromptSubmit` and display its blocking reason. These interfaces have not been individually verified here. |
+| Plain terminal | Use the [Python CLI](#terminal-access). The shell does not interpret `:cs` commands. |
+| Client without local command hooks | Use manual `sync` and queries where the rollout is available. Automatic recall and handoff require lifecycle events. |
+
+The runtime requires Python 3.10+ with `sqlite3`. FTS5 speeds up search and
+the tool can fall back to scanning messages. Git is needed for cloning and
+in-place updates. The examples use a POSIX shell. Linux is the tested
+environment for this guide. macOS, WSL and native Windows have not been
+verified here. The installer uses POSIX shell quoting and the session lock
+uses `fcntl` where available.
+
+## Install from source
+
+Keep the checkout in a stable location. Review [what gets recorded](../SECURITY.md)
+before running the installer. The user hook file applies to sessions sharing
+that Codex home, including sessions in other projects.
+
+```sh
+git clone https://github.com/viosonlee/codex-session-controls.git
+cd codex-session-controls
+python3 --version
+python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
+python3 -m codex_session_controls.cli install
+python3 -m codex_session_controls.cli doctor
+```
+
+The installer merges its handlers into `$CODEX_HOME/hooks.json`, normally
+`~/.codex/hooks.json`. It preserves unrelated handlers. It records the absolute
+paths of the interpreter and `hook.py`. Changes to this checkout apply on
+the next hook invocation.
+
+## Install from a wheel
+
+Use this alternative if you already have a release wheel. For example, with
+the 0.3.0 wheel in the current directory on a POSIX system, run the following
+in a directory **outside the source checkout**.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install ./codex_session_controls-0.3.0-py3-none-any.whl
+.venv/bin/codex-session-controls install
+.venv/bin/codex-session-controls doctor
+```
+
+Keep the environment available. Run `.venv/bin/codex-session-controls` in
+place of `python3 -m codex_session_controls.cli` in the examples. A release
+wheel includes the features in that release. See the [changelog](../CHANGELOG.md)
+before trying a command from the development branch.
+
+## Verify the installation
+
+Run `/hooks` in Codex CLI to review the definitions and trust the ones you
+intend to run. Check again when a definition changes. The official
+[Codex hooks guide](https://learn.chatgpt.com/docs/hooks) describes trust and
+lifecycle events. The project registers these seven handlers.
+
+| Event | What this tool does |
+| --- | --- |
+| `SessionStart` | Initializes settings and can restore excerpts on resume or compaction. |
+| `UserPromptSubmit` | Handles `:cs` commands locally or adds rules and relevant excerpts to an ordinary prompt. |
+| `PostToolUse` | Checks usage during a long turn and can save a draft or issue a wrap-up notice. |
+| `Stop` | Records the reply and can request or validate a handoff. |
+| `PreCompact` | Saves a checkpoint before native compaction when recording is active. |
+| `Interrupt` | Attempts to save a recovery draft when a handoff is active. |
+| `SessionEnd` | Attempts a final recovery checkpoint if there is work to preserve. |
+
+Send `:cs help` **by itself** in a Codex prompt. The hook returns a local
+message prefixed with `[cs]`. Only intercepted commands skip the model turn.
+A normal prompt exercises the recording path. After a normal reply,
+`:cs doctor` can show observed events for that session. A successful help
+response alone does not test the remaining six handlers.
+
+## Terminal access
+
+Run these examples from the checkout. A shell launched in a Codex thread
+can use `current` when `CODEX_THREAD_ID` is set. This also applies to bare
+`sync` and `mcp` without a session argument.
+
+```sh
+python3 -m codex_session_controls.cli --version
+python3 -m codex_session_controls.cli current status
+python3 -m codex_session_controls.cli current handoff status
+python3 -m codex_session_controls.cli current recall stats
+python3 -m codex_session_controls.cli current history stats
+```
+
+In an external terminal, replace `SESSION_ID` with the full ID of a session
+you administer. Use `sync` only when you intend to index that session's
+local rollout. The first sync can import existing messages. If discovery
+cannot identify a unique file, supply `--transcript PATH` to `sync` with the
+matching rollout. A paused session rejects manual sync.
+
+```sh
+python3 -m codex_session_controls.cli command SESSION_ID status
+python3 -m codex_session_controls.cli sync SESSION_ID
+python3 -m codex_session_controls.cli command SESSION_ID memory search WebSocket
+```
+
+For an agent in a receiving session, use `current` and the [grant procedure](history.md#authorizing-a-handoff)
+to access a predecessor. Never change the reader ID to bypass a missing grant.
+
+## Another computer or a moved checkout
+
+Install the code on the target machine, then review the hooks there. Use a
+checkout containing the changes you need. A clone only includes commits
+available on the remote. Local session databases, grants, skills copied into
+your home directory and handoff files do not sync with Git.
+
+When moving the tool on one computer, remove the old handlers **before**
+moving the directory or replacing the interpreter. Install again from the
+new location. Copying an old `hooks.json` can leave stale paths or duplicate
+handlers.
+
+## Updates and removal
+
+For a Git checkout, `:cs update --check` fetches the tracked branch from
+`origin` and compares commits. It leaves the working tree unchanged.
+`:cs update` fast-forwards a clean checkout. The command refuses a detached
+HEAD, another upstream remote or local-only commits. With no upstream it
+uses the same branch name on `origin`. For a wheel, upgrade in the same
+environment using your package manager.
+
+When upgrading from 0.1 or the four-hook version, rerun `install` with the
+same interpreter and review the handlers. The installer recognizes the former
+`codex_vcc/hook.py` path in the same checkout. The old `:vcc` prefix now
+passes through as prompt text.
+
+To remove the registered handlers, use the same checkout and interpreter
+used for installation. For a wheel, use its `codex-session-controls uninstall`
+entry point before removing the environment.
+
+```sh
+python3 -m codex_session_controls.cli uninstall
+```
+
+Uninstall leaves the [session files](../SECURITY.md#local-files) in place.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| The model responds to `:cs help` | Check registration with `doctor` and trust with `/hooks`. Confirm the client uses the same `CODEX_HOME` and can run the registered interpreter. Use `:cs` at the start of a separate prompt. |
+| `missing hooks: none` but no recent events | Registration and execution are separate checks. Send a normal prompt and inspect `:cs doctor` from that session. External `doctor` without a thread ID uses the `global` diagnostic context. |
+| `missing CODEX_THREAD_ID` | Use `current` inside the active thread. For your own sessions in an external terminal, see [terminal access](#terminal-access). |
+| `handoff auto` is unknown | Check `:cs help`, the installed checkout or wheel, and the path listed in `/hooks`. The 0.3.0 wheel predates this command. |
+| Usage shows `unknown` | The rollout may be missing, delayed or lack usage records. Inspect `transcript` in `:cs doctor`. Unknown usage is not a zero balance. |
+| A matching model stays off | Check `model prefix`, `handoff mode`, `config error` and pending work in `:cs handoff status`. The prefix starts unset. Changing defaults affects new sessions only. See [automatic mode](handoff.md#automatic-mode). |
+| History has no events | Check `:cs history stats`, recording mode, the rollout and `CODEX_SESSION_CONTROLS_HISTORY`. Manual queries read the existing index. |
+| A hook failed | Check the event name, time and error category in `:cs doctor`. Reproduce with synthetic data before [reporting a problem](../CONTRIBUTING.md). |

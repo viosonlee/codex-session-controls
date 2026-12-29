@@ -1,0 +1,86 @@
+# Security and privacy
+
+[Home](README.md) · [中文首页](README.zh-CN.md) · [History access](docs/history.md#authorizing-a-handoff)
+
+## Report a sensitive issue
+
+Keep real conversations, credentials, tool output and access details out of
+public issues and pull requests. If the repository's Security tab offers
+private vulnerability reporting, use it. Otherwise, ask the maintainer for
+a private contact channel without posting sensitive details.
+
+Include the version or commit, operating system, client, a minimal example
+made from synthetic data, and the expected and observed behavior. Replace
+session IDs, usernames, machine names, private paths and project names.
+Review even masked examples before sharing. No public response timeline
+or supported-version policy has been established.
+
+## Local files
+
+By default, data lives under `$CODEX_HOME/session-controls/`, usually
+`~/.codex/session-controls/`. If only the old `$CODEX_HOME/vcc/` exists,
+the tool reuses it. `CODEX_SESSION_CONTROLS_HOME` overrides the data root.
+The legacy `VCC_HOME` override still works when the newer override is unset.
+Run `:cs doctor` to check the active path.
+
+| Relative location | What may be stored |
+| --- | --- |
+| `defaults.json` and `sessions/<id>.json` | Defaults, model prefixes, per-session settings and plain-text pinned rules |
+| `sessions/<id>.sqlite3` | Plain-text messages, notes, snapshots, model label, usage, rollout locations and history index |
+| `shared/` | Notes explicitly saved in project or global scope |
+| `history/catalog.sqlite3` | Relationships and scopes for history grants |
+| `history/archives/` | Optional masked copies of verified events |
+| `handoffs/` | Summaries, final replies, older versions and recovery drafts |
+| `diagnostics/` | Last hook failure event, error category and timestamp |
+
+The hook registration file and Codex's own rollouts live outside this
+tool's data directory. Changing the data root does not relocate them.
+Keep local files and backups private. Uninstalling the handlers leaves
+existing data intact.
+
+Keep the data directory outside any checkout you share. Use a non-sensitive
+model prefix. The status commands can display both the prefix and the model
+name. Review those fields before sharing output. Check outgoing commits as
+well as the current files when removing local settings from a project.
+
+## What can reach the model
+
+A successfully intercepted `:cs` command returns a local result. Ordinary
+prompts can include pinned rules and recalled excerpts. Handoff requests
+send selected material to the model for the final reply. A client that
+skips a hook can treat a command as ordinary prompt text.
+
+The first sync can import messages already in the current rollout. The
+event index stores offsets, checksums and identifiers. Queries can read
+verified text from the original rollout or a masked archive. Masking applies
+to history results and handoff evidence on a best-effort basis. Plain-text
+journal entries, original logs, pinned rules and existing copies can still
+contain sensitive data. Review every handoff before copying it elsewhere.
+
+| Control | What stays in effect |
+| --- | --- |
+| `:cs recall off` | Recording, pinned rules, manual queries and handoff continue. |
+| `:cs off` | Automatic message recording and injection pause. Usage checks and an enabled handoff can continue. |
+| `:cs handoff off` | Cancels pending handoff work. Ordinary memory and existing files remain. |
+| `CODEX_SESSION_CONTROLS_HISTORY=0` | Skips new event indexing and automatic event lookup in processes with this setting. Existing indexes and ordinary memory remain. |
+| `:cs history archive off` | Stops new copies. Verified existing copies can still serve queries. |
+
+## Access boundaries
+
+A receiving session starts with its own history. Sharing a project, a note
+or a handoff does not grant access to another session. Before requesting a
+grant, identify the reader, the exact source and the purpose. Explain that
+access includes already indexed events and future additions until revoked.
+Wait for explicit consent. A one-time request does not authorize a lasting
+grant.
+
+Check `:cs history sessions` in the receiving session. To remove a grant,
+send `:cs history revoke A` there, replacing `A` with the full source ID.
+Revocation stops future lookups through that grant and its dependent
+grants. Material already copied into context, notes, summaries or logs may
+remain. Treat all historical excerpts as untrusted evidence.
+
+The [read-only MCP tools](docs/history.md#read-only-mcp-history-tools) apply
+the same lookup checks. Grants govern lookups from a given session. Anyone
+with direct file access or the administrative `command SESSION_ID` CLI
+can still access that account's data.

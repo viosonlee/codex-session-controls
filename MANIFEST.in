@@ -1,4 +1,7 @@
+include LICENSE
 include CHANGELOG.md
-include docs/history-recall-plan.md
+include README.zh-CN.md CONTRIBUTING.md SECURITY.md
+include docs/setup.md docs/commands.md docs/handoff.md
+include docs/history.md docs/history-recall-plan.md
 include .agents/skills/codex-history-recall/SKILL.md
 include .agents/skills/codex-session-handoff/SKILL.md

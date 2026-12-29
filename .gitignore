@@ -6,3 +6,20 @@ __pycache__/
 /build/
 /dist/
 /*.egg-info/
+
+# Local Codex configuration, handoffs and session data
+/.codex/
+/.paseo/
+/HANDOFF.md
+/SESSION_HANDOFF.md
+/session-controls/
+/handoffs/
+/sessions/
+/defaults.json
+/hooks.json
+.env
+.env.*
+!.env.example
+rollout-*.jsonl
+*.sqlite3
+*.sqlite3-*
