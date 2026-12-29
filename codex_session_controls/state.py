@@ -23,6 +23,8 @@ DEFAULT_HANDOFF_TURN_THRESHOLD = 90
 DEFAULT_HANDOFF_RESERVE_TOKENS = 12_000
 DEFAULT_HANDOFF_RESERVE_TURNS = 1
 DEFAULT_HANDOFF_MAX_ATTEMPTS = 1
+DEFAULT_HANDOFF_REQUEST_THRESHOLD = 100
+DEFAULT_HANDOFF_RESERVE_REQUESTS = 10
 
 @dataclass
 class Compression:
@@ -42,6 +44,8 @@ class HandoffPolicy:
     reserve_tokens: int = DEFAULT_HANDOFF_RESERVE_TOKENS
     reserve_turns: int = DEFAULT_HANDOFF_RESERVE_TURNS
     max_attempts: int = DEFAULT_HANDOFF_MAX_ATTEMPTS
+    request_threshold: int = DEFAULT_HANDOFF_REQUEST_THRESHOLD
+    reserve_requests: int = DEFAULT_HANDOFF_RESERVE_REQUESTS
 
     def reserve_error(self) -> str | None:
         errors = []
@@ -49,6 +53,8 @@ class HandoffPolicy:
             errors.append('reserve-turns must be less than turn')
         if self.reserve_tokens >= self.token_threshold:
             errors.append('reserve-tokens must be less than token')
+        if self.reserve_requests >= self.request_threshold:
+            errors.append('reserve-requests must be less than request')
         if errors:
             return ', '.join(errors) + '. Correct with :cs handoff config before :cs handoff on'
         return None
@@ -62,6 +68,10 @@ class HandoffPolicy:
     @property
     def turn_cutoff(self) -> int:
         return max(1, self.turn_threshold - self.reserve_turns)
+
+    @property
+    def request_cutoff(self) -> int:
+        return max(1, self.request_threshold - self.reserve_requests)
 
 
 @dataclass
@@ -204,6 +214,8 @@ def _normalize(raw: dict[str, Any], session_id: str) -> SessionState:
         reserve_tokens=_nonnegative_int(handoff_raw.get("reserve_tokens"), DEFAULT_HANDOFF_RESERVE_TOKENS),
         reserve_turns=_nonnegative_int(handoff_raw.get("reserve_turns"), DEFAULT_HANDOFF_RESERVE_TURNS),
         max_attempts=_positive_int(handoff_raw.get("max_attempts"), DEFAULT_HANDOFF_MAX_ATTEMPTS),
+        request_threshold=_positive_int(handoff_raw.get("request_threshold"), DEFAULT_HANDOFF_REQUEST_THRESHOLD),
+        reserve_requests=_nonnegative_int(handoff_raw.get("reserve_requests"), DEFAULT_HANDOFF_RESERVE_REQUESTS),
     )
     # An older writer could save reserves that made the first Stop trigger.
     # Preserve the values for inspection and correction without arming them.

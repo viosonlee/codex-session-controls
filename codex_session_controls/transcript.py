@@ -229,6 +229,69 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[Record
         yield Record(offset, end, checksum, entry, prefix)
 
 
+def _count_response(memory: Memory, record: Record, session_id: str) -> None:
+    """Estimate requests from response usage, independent of turns and tool calls."""
+    entry = record.entry
+    payload = entry['payload']
+    meta = memory.meta
+    response = None
+    if entry.get('type') == 'token_usage_record':
+        # A fork can include the parent's usage and its unlabelled token_count
+        # echo. Prefer per-response records as soon as this format appears.
+        meta['request_source'] = 'token_usage_record'
+        if (payload.get('thread_id') or payload.get('session_id') or session_id) != session_id:
+            return
+        response = payload.get('response_id')
+        usage = payload.get('thread_token_usage')
+    elif (entry.get('type') == 'event_msg' and payload.get('type') == 'token_count'
+          and meta.get('request_source') != 'token_usage_record'):
+        # Older clients only emit token_count. Rate-limit updates may repeat
+        # a sample. Use cumulative usage, never the size of the context.
+        info = payload.get('info')
+        usage = info.get('total_token_usage') if isinstance(info, dict) else None
+    else:
+        return
+    total = usage.get('total_tokens') if isinstance(usage, dict) else None
+    fallback = sha256(f'total:{total}'.encode()).digest() if type(total) is int and total > 0 else None
+    if isinstance(response, str) and response:
+        digest = sha256(('response:' + response).encode('utf-8', 'surrogatepass')).digest()
+    elif fallback:
+        digest = fallback
+    else:
+        return
+    meta.setdefault('request_source', 'token_count')
+    # Both cursors may see a record, as can a replacement rollout. Keep
+    # only digests, in the same transaction as the counter and cursors.
+    if 'model_requests' not in meta:
+        memory.db.execute('CREATE TABLE IF NOT EXISTS handoff_responses (digest BLOB PRIMARY KEY) WITHOUT ROWID')
+        meta['model_requests'] = 0
+    inserted = memory.db.execute('INSERT OR IGNORE INTO handoff_responses VALUES (?)', (digest,))
+    meta['model_requests'] += inserted.rowcount
+    if inserted.rowcount and fallback and digest != fallback:
+        # The first aggregate sample may precede its corresponding response ID.
+        replaced = memory.db.execute('DELETE FROM handoff_responses WHERE digest=?', (fallback,))
+        meta['model_requests'] -= replaced.rowcount
+
+
+def _metered_entries(memory: Memory, stream: BinaryIO, cursor: dict, session_id: str,
+                     enabled: bool) -> Iterator[Record]:
+    if not enabled:
+        memory.meta.pop('request_metered', None)
+        yield from _entries(stream, cursor, session_id)
+        return
+    if cursor['offset'] and not memory.meta.get('request_metered'):
+        # Enabling midway or upgrading an existing journal must account for
+        # earlier requests without importing messages or replaying token peaks.
+        for record in _entries(stream, {'offset': 0}, session_id):
+            if record.end_offset > cursor['offset']:
+                break
+            _count_response(memory, record, session_id)
+    memory.meta['request_metered'] = True
+    for record in _entries(stream, cursor, session_id):
+        _count_response(memory, record, session_id)
+        yield record
+
+
 def _update_usage(memory: Memory, info: dict | None, handoff: HandoffPolicy | None = None) -> None:
     if not isinstance(info, dict):
         return
@@ -251,7 +314,7 @@ def _update_usage(memory: Memory, info: dict | None, handoff: HandoffPolicy | No
 
 
 def sync_usage(memory: Memory, path: str | Path | None, handoff: HandoffPolicy | None = None,
-               *, session_id: str = '') -> None:
+               *, session_id: str = '', enabling: bool = False) -> None:
     """Read new token samples without advancing the message or history cursor."""
     if not path or not Path(path).is_file():
         return
@@ -269,7 +332,8 @@ def sync_usage(memory: Memory, path: str | Path | None, handoff: HandoffPolicy |
                 cursor['offset'] = offset
                 if 'seen_meta' in previous:
                     cursor['seen_meta'] = previous['seen_meta']
-            for record in _entries(stream, cursor, session_id):
+            track = enabling or (handoff is not None and handoff.enabled)
+            for record in _metered_entries(memory, stream, cursor, session_id, track):
                 payload = record.entry['payload']
                 if payload.get('type') == 'token_count':
                     _update_usage(memory, payload.get('info'), handoff)
@@ -333,7 +397,8 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
                 history.message(record, turn, role, body, key)
 
         pending = None
-        for record in _entries(stream, cursor, session_id):
+        track = handoff is not None and handoff.enabled
+        for record in _metered_entries(memory, stream, cursor, session_id, track):
             entry = record.entry
             timestamp = entry.get('timestamp')
             if (record.offset < cursor.get('resume_limit', 0)

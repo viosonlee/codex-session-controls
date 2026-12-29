@@ -167,16 +167,23 @@ def handoff_references(db: sqlite3.Connection, material: dict, after: int | None
         event = rows[0]
         evidence['history_ref'] = f"{session}#{event['id']}"
         refs.append(evidence['history_ref'])
-        if key == 'progress' and event['turn_id'] and after is not None:
-            # Supply navigation to recent paired tools from this reply's attempt.
-            # Their outcome cannot be inferred from the existence of a pair.
-            pairs = db.execute("""SELECT p.call_event_id, p.result_event_id
-                FROM history_tool_pairs p JOIN history_events e ON e.id=p.call_event_id
-                WHERE e.generation=? AND e.attempt=? AND e.turn_id=?
-                  AND e.id>? AND e.id<? AND p.result_event_id>? AND p.result_event_id<?
-                ORDER BY e.id DESC LIMIT 3""",
-                               (event['generation'], event['attempt'], event['turn_id'],
-                                after, event['id'], after, event['id'])).fetchall()
-            refs.extend(f'{session}#{number}' for pair in reversed(pairs) for number in pair)
+        if not event['turn_id'] or after is None:
+            continue
+        if key == 'progress':
+            lower, upper = after, event['id']
+        elif key == 'latest_request' and (not material['progress'] or evidence['id'] > material['progress']['id']):
+            # A recovery draft can precede the current turn's first reply.
+            # Only cite pairs following this request in the same attempt.
+            lower, upper = max(after, event['id']), 2**63 - 1
+        else:
+            continue
+        pairs = db.execute("""SELECT p.call_event_id, p.result_event_id
+            FROM history_tool_pairs p JOIN history_events e ON e.id=p.call_event_id
+            WHERE e.generation=? AND e.attempt=? AND e.turn_id=?
+              AND e.id>? AND e.id<? AND p.result_event_id>? AND p.result_event_id<?
+            ORDER BY e.id DESC LIMIT 3""",
+                           (event['generation'], event['attempt'], event['turn_id'],
+                            lower, upper, lower, upper)).fetchall()
+        refs.extend(f'{session}#{number}' for pair in reversed(pairs) for number in pair)
     if refs:
         material['recall']['history_refs'] = list(dict.fromkeys(refs))

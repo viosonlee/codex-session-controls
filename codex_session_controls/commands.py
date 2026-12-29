@@ -133,6 +133,7 @@ def format_status(state: SessionState, *, prefix: str = "") -> str:
         f"{prefix}archive: {'on' if state.archive.enabled else 'off'}",
         f"{prefix}handoff: {'on' if state.handoff.enabled else 'off'}; token threshold: {state.handoff.token_threshold}; turn threshold: {state.handoff.turn_threshold}",
         f"{prefix}handoff reserve: {state.handoff.reserve_tokens} tokens; {state.handoff.reserve_turns} turns",
+        f"{prefix}handoff request threshold: {state.handoff.request_threshold}; reserve: {state.handoff.reserve_requests}",
         f"{prefix}rules: {len(state.rules)}/{DEFAULT_RULE_LIMIT}",
     ]
     if error := state.handoff.reserve_error():
@@ -269,6 +270,9 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
     used = meta.get('last_total_tokens')
     token_cutoff = state.handoff.token_cutoff(meta.get('last_context_window')) if not error else None
     turn_cutoff = state.handoff.turn_cutoff if not error else None
+    request_cutoff = state.handoff.request_cutoff if not error else None
+    requests = meta.get('model_requests')
+    request_remaining = max(0, request_cutoff - requests) if request_cutoff and requests is not None else 'unknown'
     remaining = max(0, token_cutoff - used) if token_cutoff and isinstance(used, int) else 'unknown'
     if 'handoff_pending_tokens' in meta:
         remaining = 0
@@ -284,6 +288,11 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"epoch turns: {stats.epoch_turns} / {turn_cutoff or 'invalid'} ({stats.quality})",
         f"turns remaining: {max(0, turn_cutoff - stats.epoch_turns) if turn_cutoff else 'unknown'}",
         f"session turns: {stats.total_turns} ({stats.quality})",
+        f"request threshold: {state.handoff.request_threshold}",
+        f"reserve requests: {state.handoff.reserve_requests}",
+        f"model requests: {requests if requests is not None else 'unknown'} / {request_cutoff or 'invalid'} "
+        f"(estimate, {meta.get('request_source', 'no usage records')})",
+        f"requests remaining: {request_remaining}",
         f"tokens used: {used if isinstance(used, int) else 'unknown'}",
         f"token cutoff: {token_cutoff or 'invalid'}",
         f"tokens remaining: {remaining}",
@@ -313,9 +322,10 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
     action = tokens[0].lower() if tokens else 'status'
     if action == 'config':
         if len(tokens) < 3 or len(tokens[1:]) % 2:
-            raise CommandError('usage: handoff config token N turn N reserve-tokens N reserve-turns N attempts N')
+            raise CommandError('usage: handoff config token N turn N request N reserve-tokens N reserve-turns N reserve-requests N attempts N')
         names = {'token': 'token_threshold', 'turn': 'turn_threshold',
                  'reserve-tokens': 'reserve_tokens', 'reserve-turns': 'reserve_turns',
+                 'request': 'request_threshold', 'reserve-requests': 'reserve_requests',
                  'attempts': 'max_attempts'}
         updated = {}
         for name, raw in zip(tokens[1::2], tokens[2::2]):
@@ -345,14 +355,14 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
         if action in {'on', 'now', 'reset'}:
             clear_handoff_error(meta)
         if action in {'on', 'off', 'now', 'reset'}:
-            for key in ('handoff_pending_tokens', 'handoff_draft_path', 'handoff_draft_at',
+            for key in ('handoff_pending_tokens', 'handoff_request_notified', 'handoff_draft_path', 'handoff_draft_at',
                         'handoff_draft_event', 'handoff_draft_error', 'handoff_draft_for_threshold'):
                 meta.pop(key, None)
         if action in {'on', 'off'}:
             if action == 'on':
                 # Catch up to the enable boundary without latching earlier peaks.
                 rollout = transcript_path or meta.get('cursor', {}).get('path') or find_rollout(session_id)
-                sync_usage(memory, rollout, session_id=session_id)
+                sync_usage(memory, rollout, session_id=session_id, enabling=True)
                 meta.pop('handoff_trigger', None)
             state.handoff.enabled = action == 'on'
             save_state(state, root)
@@ -365,7 +375,11 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             meta.update(handoff_state='armed', handoff_trigger='manual', handoff_attempts=0)
         elif action == 'reset':
             rollout = transcript_path or meta.get('cursor', {}).get('path') or find_rollout(session_id)
-            sync(memory, rollout, session_id, paused=state.compression.mode == 'native')
+            sync(memory, rollout, session_id, paused=state.compression.mode == 'native', handoff=state.handoff)
+            meta.pop('handoff_pending_tokens', None)
+            # A local reset cannot replenish a provider's session allowance.
+            # Avoid re-triggering before a new response arrives.
+            meta['request_reset_at'] = meta.get('model_requests', 0)
             total, _ = memory.turn_stats()
             memory.reset_handoff_material()
             for key in ('handoff_trigger', 'handoff_snapshot_id', 'handoff_requested_turn',
@@ -416,6 +430,7 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs reset — restore defaults for this session",
             ":cs recall on|off|auto|passive|deep|last|stats",
             ":cs handoff status|config|on|off|now|show|reset",
+            ":cs handoff config request 100 reserve-requests 10 — set the estimated model request budget",
             ":cs history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
             ":cs history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE",
             ":cs history archive status|verify|on|off|sync|rebuild|clean",

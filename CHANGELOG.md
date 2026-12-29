@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added an estimated model request budget to automatic handoff. A long turn
+  can now save a recovery draft and receive a wrap-up instruction before
+  the provider stops accepting requests. The default trigger is 90 estimated
+  requests, with 10 reserved out of 100. Existing turn and token limits still apply.
+
 ## 0.3.0
 
 ### Upgrade

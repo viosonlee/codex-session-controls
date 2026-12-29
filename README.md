@@ -87,6 +87,7 @@ sending it to the model:
 :cs handoff now             # request a handoff after the next normal reply
 :cs handoff on|off
 :cs handoff config token 250000 turn 90 reserve-tokens 12000 reserve-turns 1 attempts 1
+:cs handoff config request 100 reserve-requests 10  # start wrapping up at 90 estimated requests
 :cs handoff show            # recover or preview the current handoff
 :cs handoff reset           # restart turn counting and handoff evidence, not history
 
@@ -363,7 +364,8 @@ its own prompt without additional recall.
   messages only. Use `:cs handoff show` for a fresh copy instead of reusing
   an old reply that may contain keywords whose source was trimmed.
 - Automatic handoff is off for new sessions until enabled with `:cs handoff on`.
-  Tune token/turn thresholds, reserves and attempts with `:cs handoff config`.
+  Tune token, turn and model request thresholds, reserves and attempts with
+  `:cs handoff config`. Omitted values keep their current settings.
   Each reserve must be smaller than its threshold. The command checks
   the proposed values together with unchanged settings before saving.
   Replaced handoffs are archived under `handoffs/history/<session-id>/`.
@@ -376,6 +378,27 @@ its own prompt without additional recall.
   the pending crossing. When a unique rollout is available, enabling handoff
   uses its latest usage and skips older peaks. Pausing local recording with
   `:cs off` leaves handoff monitoring active if it was enabled.
+- One long turn can involve many model requests. The default request budget
+  is 100 with 10 reserved for wrapping up. At 90 estimated requests the next
+  tool completion saves a masked recovery draft when evidence is available
+  and sends a one-time instruction to finish the current reply. When the
+  latest request has a unique history event, an in-progress draft can cite
+  up to three recent tool pairs from that attempt by event number. The next
+  eligible `Stop` refreshes the draft and requests the formal handoff. A
+  reply that reaches the cutoff without tool use also gets this protection.
+  The request, turn and token limits work independently. The first one
+  reached can trigger the handoff.
+- `:cs handoff status` shows the estimated request count and the distance
+  to the local trigger. The count uses distinct response IDs from the
+  session's `token_usage_record` events. Older logs can supply distinct
+  cumulative token totals instead. Missing evidence is shown as `unknown`.
+  Usage before enabling is counted when available. Compaction, re-enabling
+  and `:cs handoff reset` do not replenish the provider's session budget.
+  After a reset, the request guard waits for a new response to trigger again.
+  Local usage records can lag or omit failed requests. The provider may
+  count differently, and a client can ignore the wrap-up instruction.
+  Increase `reserve-requests` for more margin. If a continuation fails,
+  check the draft path in `:cs handoff status` or use `:cs handoff show`.
 - When there is work to recover, the first tool check over the cutoff saves
   a masked Markdown draft under `handoffs/drafts/<session-id>.md`. With
   automatic handoff enabled, `PreCompact`, `Interrupt` and `SessionEnd` also
@@ -385,11 +408,11 @@ its own prompt without additional recall.
   unfinished work. Review it before sharing. A forced process kill may skip
   shutdown hooks. The latest draft remains on disk until the next draft
   replaces it, including across a reset.
-- Handoff defaults to a 250,000-token threshold and a 90-turn threshold. It
+- The other two thresholds default to 250,000 tokens and 90 turns. Handoff
   reserves 12,000 tokens and one turn for the final response. Existing saved
   settings stay in effect. Use `:cs handoff config turn 90` to update only the
-  current session's turn threshold without resetting its count. The first `Stop`
-  near either limit returns a continuation instruction. The next `Stop`
+  current session's turn threshold without resetting its count. The first eligible
+  `Stop` near a limit returns a continuation instruction. The next `Stop`
   checks unique markers, the title, 11 ordered sections, three progress
   subsections, nonempty content and the frozen recall settings and session ID.
   It saves a valid reply without blocking again in the same epoch. Recall
