@@ -23,7 +23,7 @@ def _git(repo: Path, *args: str, quiet: bool = False) -> str:
     if result.returncode:
         message = result.stderr.strip() or result.stdout.strip()
         if quiet:
-            raise UpdateError("could not contact origin; check network access and SSH authentication")
+            raise UpdateError("could not fetch the branch from origin; check its name and remote access")
         raise UpdateError(message[:400] or "Git update failed")
     return result.stdout.strip()
 
@@ -49,15 +49,19 @@ def update_project(repo_root: Path, *, check_only: bool = False) -> str:
         if dirty:
             raise UpdateError("local changes detected; commit or stash them before updating")
 
-    _git(repo, "fetch", "--quiet", "origin", quiet=True)
-    try:
-        upstream = _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
-    except UpdateError:
-        upstream = f"origin/{branch}"
-        try:
-            _git(repo, "rev-parse", "--verify", upstream)
-        except UpdateError as exc:
-            raise UpdateError(f"origin has no branch matching '{branch}'") from exc
+    tracking = _git(repo, "for-each-ref", "--format=%(upstream:remotename) %(upstream:remoteref)",
+                    f"refs/heads/{branch}")
+    remote_ref = f"refs/heads/{branch}"
+    if tracking:
+        remote, _, remote_ref = tracking.partition(" ")
+        if remote != "origin" or not remote_ref.startswith("refs/heads/"):
+            raise UpdateError("current branch does not track a branch on origin; update refused")
+
+    # Fetch this exact head, including in single-branch checkouts. Pin the comparison
+    # and merge to the same commit even if a background fetch updates the ref.
+    target = "refs/remotes/origin/" + remote_ref.removeprefix("refs/heads/")
+    _git(repo, "fetch", "--quiet", "origin", f"+{remote_ref}:{target}", quiet=True)
+    upstream = _git(repo, "rev-parse", "--verify", f"{target}^{{commit}}")
 
     counts = _git(repo, "rev-list", "--left-right", "--count", f"HEAD...{upstream}").split()
     if len(counts) != 2:

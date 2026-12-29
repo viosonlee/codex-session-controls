@@ -99,10 +99,10 @@ sending it to the model:
 Each session is isolated by its Codex session ID. Use `:cs` in the Codex TUI;
 an unknown slash command can be rejected before the hook runs.
 
-The update command requires a Git checkout with an `origin` remote and a clean
-working tree. It only fast-forwards the current branch; it refuses local edits
-or commits not present on `origin`. The next hook invocation uses the updated
-code.
+The update command requires a clean Git checkout. It fast-forwards the current
+branch from its upstream on `origin`, or from the same branch name on `origin`
+when there is no upstream. It refuses other upstreams and local-only commits.
+The next hook invocation uses the updated code.
 
 ## Terminal and clients without hooks
 
