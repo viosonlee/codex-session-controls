@@ -7,7 +7,7 @@ import json
 import shlex
 from pathlib import Path
 from . import memory_commands
-from .handoff import (clear_handoff_error, handoff_error_message, read_handoff,
+from .handoff import (clear_handoff_error, handoff_error_message, has_handoff_draft, read_handoff,
                       render_deterministic_handoff)
 from .memory import Memory, journal
 
@@ -304,7 +304,7 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"last hook: {meta.get('last_event', 'none')} {meta.get('last_event_at', '')}".rstrip(),
     ]
     if not output:
-        if meta.get('handoff_draft_path'):
+        if has_handoff_draft(meta):
             lines.append(f"draft: {meta['handoff_draft_path']} ({meta['handoff_draft_event']} {meta['handoff_draft_at']})")
         if meta.get('handoff_draft_error'):
             lines.append("draft: draft_save_failed")
@@ -334,14 +334,17 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             minimum = 0 if name.startswith('reserve-') else 1
             updated[names[name]] = _integer(raw, name, minimum)
 
-        def configure(current: SessionState) -> None:
-            policy = replace(current.handoff, **updated)
+        with locked_file(session_path(session_id, root)), journal(session_id, root) as memory:
+            state = load_state(session_id, root)
+            policy = replace(state.handoff, **updated)
             if error := policy.reserve_error():
                 raise CommandError(error)
-            current.handoff = policy
-
-        state = update_state(session_id, configure, root)
-        with journal(session_id, root) as memory:
+            if policy.request_cutoff != state.handoff.request_cutoff:
+                memory.meta.pop('handoff_request_notified', None)
+            if policy.token_cutoff(None) != state.handoff.token_cutoff(None):
+                memory.meta.pop('handoff_draft_for_tokens', None)
+            state.handoff = policy
+            save_state(state, root)
             return _handoff_status(state, memory)
     if len(tokens) != 1 or action not in {'status', 'on', 'off', 'now', 'show', 'reset'}:
         raise CommandError('usage: handoff status|config|on|off|now|show|reset')
@@ -354,9 +357,10 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             raise CommandError(error)
         if action in {'on', 'now', 'reset'}:
             clear_handoff_error(meta)
-        if action in {'on', 'off', 'now', 'reset'}:
+        if action in {'on', 'off', 'reset'} or (action == 'now' and meta['handoff_state'] not in {'idle', 'armed'}):
             for key in ('handoff_pending_tokens', 'handoff_request_notified', 'handoff_draft_path', 'handoff_draft_at',
-                        'handoff_draft_event', 'handoff_draft_error', 'handoff_draft_for_threshold'):
+                        'handoff_draft_event', 'handoff_draft_error', 'handoff_draft_for_threshold',
+                        'handoff_draft_for_tokens'):
                 meta.pop(key, None)
         if action in {'on', 'off'}:
             if action == 'on':

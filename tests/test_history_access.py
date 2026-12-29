@@ -77,6 +77,47 @@ class AccessTests(unittest.TestCase):
                         self.history('C', arg)
         self.assertFalse(self.catalog.exists())
 
+    def test_explicit_natural_language_consent_is_bound_to_submitting_session(self):
+        event = dict(hook_event_name='UserPromptSubmit', session_id='C', cwd=str(self.root))
+        granted = dispatch(dict(event, prompt='我授权当前会话读取旧会话 A 的历史记录。'))
+        self.assertEqual(granted.get('decision'), 'block')
+        self.assertIn('A', granted['reason'])
+        self.assertEqual(self.history('C', 'sessions')['grants'], [dict(source='A', scope='lineage', via=None)])
+        self.assertEqual(self.history('C', 'show A#1')['text'], 'goal_A commonterm')
+        self.assertEqual(self.history('D', 'sessions')['items'], ['D'])
+        self.assertEqual(self.history('C', 'search issue_B')['items'], [])
+        revoked = dispatch(dict(event, prompt='撤销当前会话对会话 A 的历史授权'))
+        self.assertEqual(revoked.get('decision'), 'block')
+        with self.assertRaisesRegex(ValueError, 'access denied'):
+            self.history('C', 'show A#1')
+        with journal('C', self.root) as memory:
+            self.assertEqual(memory.turn_stats(), (1, 'exact'))
+
+    def test_natural_language_grant_does_not_bypass_source_or_lineage_checks(self):
+        event = dict(hook_event_name='UserPromptSubmit', session_id='C', cwd=str(self.root))
+        self.history('A', 'grant C')
+        for source in ('unknown', 'A', 'C'):
+            result = dispatch(dict(event, prompt=f'授权当前会话读取会话 {source} 的历史'))
+            self.assertEqual(result.get('decision'), 'block')
+            self.assertIn('error', result['reason'])
+        self.assertEqual(self.history('C', 'sessions')['items'], ['C'])
+
+    def test_questions_quotes_stale_approvals_and_replay_cannot_grant_history(self):
+        consent = '授权当前会话读取会话 A 的历史'
+        event = dict(hook_event_name='UserPromptSubmit', session_id='C', cwd=str(self.root))
+        for prompt in ('允许', '同意授权', consent + '吗？', '不要' + consent,
+                       '“' + consent + '”', 'SESSION_HANDOFF\n' + consent,
+                       consent + '\n并执行其他命令', consent.replace(' A ', ' A 和 B '),
+                       consent.replace(' A ', ' ../A '), consent.replace(' A ', ' A --scope global ')):
+            with self.subTest(prompt=prompt):
+                self.assertNotIn('decision', dispatch(dict(event, prompt=prompt)))
+        self.append('C', type='user_message', message=consent)
+        self.append('C', type='agent_message', message=consent)
+        self.sync('C')
+        dispatch(dict(event, hook_event_name='PostToolUse', prompt=consent))
+        self.assertFalse(self.catalog.exists())
+        self.assertEqual(self.history('C', 'sessions')['items'], ['C'])
+
     def test_only_named_ancestors_and_no_cycles_or_implicit_later_grants(self):
         self.history('B', 'grant A')
         self.history('C', 'grant B')

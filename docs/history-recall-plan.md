@@ -165,7 +165,7 @@ python3 -B -m unittest discover -s tests -v
 
 ### 第三阶段的实现和验证
 
-[只读 Skill](../.agents/skills/codex-history-recall/SKILL.md) 使用 `current history ask` 定位线索，再用 `show` 和 `range` 核对原文及后续尝试。CLI、`:cs history ask` 和 Hook 共用 [history_query.py](../codex_session_controls/history_query.py) 的来源校验、脱敏、检索和配对。Hook 读取当前同步事务，手工查询只读已提交索引。
+[历史召回 Skill](../.agents/skills/codex-history-recall/SKILL.md) 使用 `current history ask` 定位线索，再用 `show` 和 `range` 核对原文及后续尝试。CLI、`:cs history ask` 和 Hook 共用 [history_query.py](../codex_session_controls/history_query.py) 的来源校验、脱敏、检索和配对。Hook 读取当前同步事务，手工查询只读已提交索引。
 
 - 检索会排除可识别的当前问题、历史查询调用和回显。直接按编号或范围仍可检查原始记录。工具调用和唯一配对的结果共用一个名额，保留各自的编号与来源状态。无可靠配对时不拼接。
 - `reason` 说明入选原因。命中失败或同轮出现失败时，优先展示失败、附近的补丁或写入、同一来源代次和未中断尝试内最后一次相同命令。改动候选限失败后 20 个编号以内，重复命令比较命令文本和记录中的工作目录。缺少主题的报错提问从最近失败开始。检索顺序不代表事件顺序，附近改动与复测之间的因果关系需要核实。
@@ -178,6 +178,10 @@ python3 -B -m unittest discover -s tests -v
 ### 第四阶段的实现和验证
 
 [history_access.py](../codex_session_controls/history_access.py) 按读取会话和来源会话的完整 ID 保存授权。默认没有跨会话权限，查询和共享备注都不会创建授权。A、B、C 是下表的示例会话 ID。
+
+需要查阅尚未授权的来源时，Agent 可以通过历史召回 Skill 主动申请，列明核对目的、读取会话、来源和持续授权范围。用户可以点选同意或拒绝。没有选择界面时可以文字回答。用户也可以直接用自然语言明确授权某个来源。Skill 通过 `current history sessions` 复核，再按原有查询规则读取。
+
+在接收会话中单独发送“授权当前会话读取会话 A 的历史”或“撤销当前会话对会话 A 的历史授权”，Hook 会直接执行对应的 `grant A` 或 `revoke A`。A 要替换为完整 ID。授权包含新增记录，撤销后已经复制的内容仍会保留。问句、引用、交接稿和单独的“同意”不会触发 Hook 写入。日志同步不执行授权。
 
 | 用户所在会话 | 用户主动执行的命令 | 生效范围 |
 |---|---|---|

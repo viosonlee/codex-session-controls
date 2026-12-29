@@ -221,6 +221,27 @@ By default, a new session can only read its own events. A reference like
 A, B or C. Only issue grants intentionally in the receiving session.
 A handoff, a past command and a shared project directory confer no access.
 
+With the [codex-history-recall skill](.agents/skills/codex-history-recall/SKILL.md),
+you can authorize a named source in your own words. If the agent needs
+evidence from an unapproved session, it can ask for access. Review the
+purpose, both session IDs and the scope, then choose whether to grant access.
+Clients without a choice UI can use a text reply. A grant covers indexed
+events and future additions until revoked. Declining leaves access unchanged.
+
+The prompt hook also accepts these standalone instructions without a model
+request. Replace A with the source's full session ID. Each line is a separate
+action in the receiving session. The first grants direct lineage access and
+the second revokes it.
+
+```text
+授权当前会话读取会话 A 的历史
+撤销当前会话对会话 A 的历史授权
+```
+
+Questions, quotations, multiline handoffs and bare confirmations such as
+`同意` do not trigger the hook's grant command. An agent can accept a
+confirmation only in response to a specific pending request.
+
 For a handoff from A to B, the user in B can run the following commands.
 
 ```text
@@ -270,7 +291,7 @@ A as well, name it separately via B. The user in C can run these commands.
 
 ### Natural-language history recall
 
-Use the read-only [codex-history-recall skill](.agents/skills/codex-history-recall/SKILL.md)
+Use the [codex-history-recall skill](.agents/skills/codex-history-recall/SKILL.md)
 in this checkout, or run the query in the current Codex thread.
 
 ```sh
@@ -389,9 +410,11 @@ its own prompt without additional recall.
   The request, turn and token limits work independently. The first one
   reached can trigger the handoff.
 - `:cs handoff status` shows the estimated request count and the distance
-  to the local trigger. The count uses distinct response IDs from the
-  session's `token_usage_record` events. Older logs can supply distinct
-  cumulative token totals instead. Missing evidence is shown as `unknown`.
+  to the local trigger. The meter pairs local response IDs with cumulative
+  token totals. A reused ID with a new total counts as another request.
+  Unpaired cumulative totals count once, even in mixed logs. Replayed
+  samples and identifiable parent-session echoes are excluded. Missing
+  evidence is shown as `unknown`.
   Usage before enabling is counted when available. Compaction, re-enabling
   and `:cs handoff reset` do not replenish the provider's session budget.
   After a reset, the request guard waits for a new response to trigger again.
@@ -401,7 +424,12 @@ its own prompt without additional recall.
   check the draft path in `:cs handoff status` or use `:cs handoff show`.
 - When there is work to recover, the first tool check over the cutoff saves
   a masked Markdown draft under `handoffs/drafts/<session-id>.md`. With
-  automatic handoff enabled, `PreCompact`, `Interrupt` and `SessionEnd` also
+  a threshold still pending, the next tool check can replace a missing
+  draft without repeating the warning. A queued `:cs handoff now` keeps
+  request monitoring active through the next normal reply, including
+  when automatic handoff is off. It keeps the manual trigger and leaves
+  the automatic setting unchanged. With automatic handoff enabled,
+  `PreCompact`, `Interrupt` and `SessionEnd` also
   save a draft below the cutoff. A compact restart can recover a missed
   checkpoint. These events never block the task, consume a model attempt or
   replace a validated handoff. A draft records local evidence and may omit

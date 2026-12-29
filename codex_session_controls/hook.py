@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
@@ -14,11 +15,29 @@ from codex_session_controls.lifecycle import EVENTS, handle
 from codex_session_controls.state import record_hook_failure, session_controls_home
 
 
+def _history_consent(prompt: str) -> tuple[str, str] | None:
+    """Only a standalone instruction in the live user prompt can change access."""
+    source = r'[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*'
+    for action, pattern in (
+        ('grant', rf'(?:我|请)?授权当前会话(?:读取|访问)(?:旧)?会话{source}的历史(?:记录)?'),
+        ('revoke', rf'请?撤销当前会话对(?:旧)?会话{source}的历史授权'),
+    ):
+        match = re.fullmatch(pattern + r'[。！!]?', prompt.strip())
+        if match:
+            return action, match[1]
+    return None
+
+
 def dispatch(event: dict) -> dict:
     name = event.get('hook_event_name')
     if name not in EVENTS:
         return {}
-    args = parse_command(str(event.get('prompt') or '')) if name == 'UserPromptSubmit' else None
+    prompt = str(event.get('prompt') or '') if name == 'UserPromptSubmit' else ''
+    args = parse_command(prompt)
+    consent = _history_consent(prompt) if prompt and args is None else None
+    if consent:
+        action, source = consent
+        args = f'history {action} {source}'
     sid = str(event.get('session_id') or '').strip()
     try:
         if not sid:
@@ -27,6 +46,12 @@ def dispatch(event: dict) -> dict:
             return handle(dict(event, session_id=sid), session_controls_home())
         message = execute_command(sid, args, session_controls_home(), cwd=Path(event.get('cwd') or Path.cwd()),
                                   transcript_path=event.get('transcript_path'))
+        if consent:
+            if action == 'grant':
+                message = (f'已授权当前会话读取会话 {source} 的已索引历史及后续追加记录。'
+                           f'可发送「撤销当前会话对会话 {source} 的历史授权」。')
+            else:
+                message = f'当前会话对会话 {source} 的历史授权已撤销。已复制的内容仍会保留。'
     except (CommandError, ValueError, TypeError, AttributeError, OverflowError, OSError, RuntimeError, sqlite3.Error) as exc:
         if args is None:
             # A journal error may have rolled back all metadata for this event.

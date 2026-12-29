@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added natural-language history grants and revocations for a named
+  session. The history recall skill can request confirmation before
+  reading a predecessor. MCP history tools remain read-only.
+- Corrected request estimates for mixed logs, inherited usage, reused
+  response IDs and anonymous replays. Handoff drafts now survive threshold
+  changes and queued manual requests. A tool check can restore a missing
+  draft without repeating the wrap-up notice.
 - Added an estimated model request budget to automatic handoff. A long turn
   can now save a recovery draft and receive a wrap-up instruction before
   the provider stops accepting requests. The default trigger is 90 estimated

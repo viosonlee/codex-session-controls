@@ -229,67 +229,132 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str) -> Iterator[Record
         yield Record(offset, end, checksum, entry, prefix)
 
 
-def _count_response(memory: Memory, record: Record, session_id: str) -> None:
-    """Estimate requests from response usage, independent of turns and tool calls."""
+# A labelled local observation takes precedence over an inherited total.
+_FOREIGN, _LOCAL, _IDENTIFIED = range(3)
+_REQUEST_METER_VERSION = 3
+
+
+def _usage_total(usage: dict | None) -> bytes | None:
+    total = usage.get('total_tokens') if isinstance(usage, dict) else None
+    return sha256(f'total:{total}'.encode()).digest() if type(total) is int and total > 0 else None
+
+
+def _count_response(memory: Memory, record: Record, session_id: str) -> bool:
+    """Count local evidence once. Return False for foreign usage, including its context sample."""
     entry = record.entry
     payload = entry['payload']
-    meta = memory.meta
+    detailed = entry.get('type') == 'token_usage_record'
     response = None
-    if entry.get('type') == 'token_usage_record':
-        # A fork can include the parent's usage and its unlabelled token_count
-        # echo. Prefer per-response records as soon as this format appears.
-        meta['request_source'] = 'token_usage_record'
-        if (payload.get('thread_id') or payload.get('session_id') or session_id) != session_id:
-            return
-        response = payload.get('response_id')
-        usage = payload.get('thread_token_usage')
-    elif (entry.get('type') == 'event_msg' and payload.get('type') == 'token_count'
-          and meta.get('request_source') != 'token_usage_record'):
-        # Older clients only emit token_count. Rate-limit updates may repeat
-        # a sample. Use cumulative usage, never the size of the context.
+    if detailed:
+        total = _usage_total(payload.get('thread_token_usage'))
+        value = payload.get('response_id')
+        if isinstance(value, str) and value:
+            response = sha256(('response:' + value).encode('utf-8', 'surrogatepass')).digest()
+    elif entry.get('type') == 'event_msg' and payload.get('type') == 'token_count':
         info = payload.get('info')
-        usage = info.get('total_token_usage') if isinstance(info, dict) else None
+        total = _usage_total(info.get('total_token_usage')) if isinstance(info, dict) else None
     else:
-        return
-    total = usage.get('total_tokens') if isinstance(usage, dict) else None
-    fallback = sha256(f'total:{total}'.encode()).digest() if type(total) is int and total > 0 else None
-    if isinstance(response, str) and response:
-        digest = sha256(('response:' + response).encode('utf-8', 'surrogatepass')).digest()
-    elif fallback:
-        digest = fallback
+        return True
+
+    db, meta = memory.db, memory.meta
+    owner = payload.get('thread_id') or payload.get('session_id')
+    foreign = bool(owner and owner != session_id)
+    if not total and (not response or foreign):
+        return not foreign
+
+    # Retain links even after promoting an anonymous total to a response ID.
+    digest = response or total
+    if total and response and not foreign:
+        linked = db.execute('INSERT OR IGNORE INTO handoff_usage_links(total, kind, response) VALUES (?, ?, ?)',
+                            (total, _IDENTIFIED, response))
+        if not linked.rowcount:
+            return True
+        # Preserve the original ID digest for the first total, including IDs
+        # recorded before this upgrade or previously seen without a total.
+        if db.execute('SELECT 1 FROM handoff_usage_links WHERE response=? AND total!=?',
+                      (response, total)).fetchone():
+            digest = sha256(response + total).digest()
+    elif total:
+        if detailed or owner:
+            db.execute('INSERT OR IGNORE INTO handoff_usage_links(total, kind, response) VALUES (?, ?, ?)',
+                       (total, _FOREIGN if foreign else _LOCAL, b'' if foreign else b'local'))
+        # Explicit local evidence wins a collision with a parent's total.
+        best = db.execute('SELECT max(kind) FROM handoff_usage_links WHERE total=?', (total,)).fetchone()[0]
+        if best == _IDENTIFIED or (foreign and best == _LOCAL):
+            return not foreign
+        foreign = best == _FOREIGN
+
+    if total and (response or foreign):
+        # A preceding anonymous sample is now accounted for or disowned.
+        removed = db.execute('DELETE FROM handoff_responses WHERE digest=?', (total,))
+        if removed.rowcount:
+            meta['model_requests'] -= 1
+    if foreign:
+        if meta.get('model_requests') == 0:
+            meta.pop('model_requests')
+            meta.pop('request_source', None)
+        return False
+    if detailed:
+        meta['request_source'] = 'token_usage_record'
     else:
-        return
-    meta.setdefault('request_source', 'token_count')
-    # Both cursors may see a record, as can a replacement rollout. Keep
-    # only digests, in the same transaction as the counter and cursors.
-    if 'model_requests' not in meta:
-        memory.db.execute('CREATE TABLE IF NOT EXISTS handoff_responses (digest BLOB PRIMARY KEY) WITHOUT ROWID')
-        meta['model_requests'] = 0
-    inserted = memory.db.execute('INSERT OR IGNORE INTO handoff_responses VALUES (?)', (digest,))
-    meta['model_requests'] += inserted.rowcount
-    if inserted.rowcount and fallback and digest != fallback:
-        # The first aggregate sample may precede its corresponding response ID.
-        replaced = memory.db.execute('DELETE FROM handoff_responses WHERE digest=?', (fallback,))
-        meta['model_requests'] -= replaced.rowcount
+        meta.setdefault('request_source', 'token_count')
+    inserted = db.execute('INSERT OR IGNORE INTO handoff_responses VALUES (?)', (digest,))
+    meta['model_requests'] = meta.get('model_requests', 0) + inserted.rowcount
+    return True
 
 
 def _metered_entries(memory: Memory, stream: BinaryIO, cursor: dict, session_id: str,
-                     enabled: bool) -> Iterator[Record]:
-    if not enabled:
+                     policy: HandoffPolicy | None, *, enabling: bool = False) -> Iterator[Record]:
+    enabled = policy is not None and (policy.enabled or memory.meta['handoff_state'] == 'armed')
+    if not (enabled or enabling):
         memory.meta.pop('request_metered', None)
         yield from _entries(stream, cursor, session_id)
         return
-    if cursor['offset'] and not memory.meta.get('request_metered'):
-        # Enabling midway or upgrading an existing journal must account for
-        # earlier requests without importing messages or replaying token peaks.
-        for record in _entries(stream, {'offset': 0}, session_id):
-            if record.end_offset > cursor['offset']:
-                break
-            _count_response(memory, record, session_id)
-    memory.meta['request_metered'] = True
+    version = memory.meta.get('request_metered')
+    if version != _REQUEST_METER_VERSION:
+        # Additive upgrade from the original ID-only meter. Preserve digests
+        # even when part of the old rollout is no longer available.
+        db = memory.db
+        db.execute('CREATE TABLE IF NOT EXISTS handoff_responses (digest BLOB PRIMARY KEY) WITHOUT ROWID')
+        db.execute("""CREATE TABLE IF NOT EXISTS handoff_usage_links (
+            total BLOB, response BLOB, kind INTEGER, PRIMARY KEY(total, response)) WITHOUT ROWID""")
+        # Live hooks may have written links before the ownership column was
+        # introduced. Preserve their keys and classify the two non-ID markers.
+        if 'kind' not in {col[1] for col in db.execute('PRAGMA table_info(handoff_usage_links)')}:
+            db.execute('ALTER TABLE handoff_usage_links ADD COLUMN kind INTEGER')
+            db.execute('''UPDATE handoff_usage_links SET kind =
+                          CASE response WHEN ? THEN ? WHEN ? THEN ? ELSE ? END''',
+                       (b'', _FOREIGN, b'local', _LOCAL, _IDENTIFIED))
+        db.execute('CREATE INDEX IF NOT EXISTS handoff_usage_by_id ON handoff_usage_links(response)')
+        if cursor['offset']:
+            # A reset at the old meter's last observation must also cover
+            # recovered samples in that same prefix.
+            at_reset = (version is True and memory.meta.get('request_reset_at') ==
+                        memory.meta.get('model_requests', 0))
+            for record in _entries(stream, {'offset': 0}, session_id):
+                if record.end_offset > cursor['offset']:
+                    break
+                _count_response(memory, record, session_id)
+            if at_reset:
+                memory.meta['request_reset_at'] = memory.meta.get('model_requests', 0)
+        memory.meta['request_metered'] = _REQUEST_METER_VERSION
+
+    # An unlabelled sample can immediately precede its owner. Resolve that
+    # pair before exposing a parent's context peak to the token guard.
+    pending = None
     for record in _entries(stream, cursor, session_id):
-        _count_response(memory, record, session_id)
-        yield record
+        local = _count_response(memory, record, session_id)
+        if pending is not None:
+            if local or _count_response(memory, pending, session_id):
+                yield pending
+            pending = None
+        if local:
+            if record.entry['payload'].get('type') == 'token_count':
+                pending = record
+            else:
+                yield record
+    if pending is not None:
+        yield pending
 
 
 def _update_usage(memory: Memory, info: dict | None, handoff: HandoffPolicy | None = None) -> None:
@@ -332,8 +397,7 @@ def sync_usage(memory: Memory, path: str | Path | None, handoff: HandoffPolicy |
                 cursor['offset'] = offset
                 if 'seen_meta' in previous:
                     cursor['seen_meta'] = previous['seen_meta']
-            track = enabling or (handoff is not None and handoff.enabled)
-            for record in _metered_entries(memory, stream, cursor, session_id, track):
+            for record in _metered_entries(memory, stream, cursor, session_id, handoff, enabling=enabling):
                 payload = record.entry['payload']
                 if payload.get('type') == 'token_count':
                     _update_usage(memory, payload.get('info'), handoff)
@@ -397,8 +461,7 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
                 history.message(record, turn, role, body, key)
 
         pending = None
-        track = handoff is not None and handoff.enabled
-        for record in _metered_entries(memory, stream, cursor, session_id, track):
+        for record in _metered_entries(memory, stream, cursor, session_id, handoff):
             entry = record.entry
             timestamp = entry.get('timestamp')
             if (record.offset < cursor.get('resume_limit', 0)

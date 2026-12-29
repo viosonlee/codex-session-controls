@@ -71,7 +71,7 @@ def clear_handoff_error(meta: dict) -> None:
 
 def observe_handoff_tokens(meta: dict, policy: HandoffPolicy) -> None:
     """Latch a crossing before another sample or compaction replaces the usage."""
-    if not policy.enabled or meta.get('handoff_state', 'idle') != 'idle':
+    if not policy.enabled or meta.get('handoff_state', 'idle') not in {'idle', 'armed'}:
         return
     used = meta.get('last_total_tokens')
     if type(used) is not int:
@@ -379,6 +379,11 @@ def handoff_path(root: Path, session_id: str) -> Path:
     if not safe or safe != session_id or safe in {".", ".."}:
         raise ValueError("invalid Codex session id")
     return root / "handoffs" / f"{safe}.md"
+
+
+def has_handoff_draft(meta: dict) -> bool:
+    path = meta.get('handoff_draft_path')
+    return isinstance(path, str) and Path(path).is_file()
 
 
 def save_handoff_draft(root: Path, session_id: str, material: dict) -> Path:

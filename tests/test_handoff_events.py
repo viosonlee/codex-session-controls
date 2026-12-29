@@ -1,5 +1,6 @@
 """Exercise handoff boundaries using only temporary journals and synthetic events."""
 from contextlib import redirect_stdout
+from hashlib import sha256
 import io
 import json
 import os
@@ -47,15 +48,291 @@ class HandoffEventTests(unittest.TestCase):
         with journal('sid', self.root) as memory:
             return memory.meta.copy()
 
+    def write(self, kind, **payload):
+        with self.log.open('a') as stream:
+            print(json.dumps(dict(type=kind, payload=payload)), file=stream)
+
+    def record(self, total, response_id, thread='sid'):
+        self.write('token_usage_record', thread_id=thread, response_id=response_id, turn_id='t',
+                   thread_token_usage=dict(total_tokens=total), usage=dict(total_tokens=1000))
+
+    def sample(self, total, used=1000, **payload):
+        info = dict(total_token_usage=dict(total_tokens=total), last_token_usage=dict(total_tokens=used))
+        self.write('event_msg', type='token_count', info=info, **payload)
+
     def response(self, number, thread='sid'):
         # Codex writes a usage record and a separate token_count for one response.
-        with self.log.open('a') as stream:
-            total = dict(total_tokens=number * 1000)
-            payload = dict(thread_id=thread, response_id=f'resp_{number}', turn_id='t',
-                           thread_token_usage=total, usage=dict(total_tokens=1000))
-            print(json.dumps(dict(type='token_usage_record', payload=payload)), file=stream)
-            info = dict(total_token_usage=total, last_token_usage=payload['usage'])
-            print(json.dumps(dict(type='event_msg', payload=dict(type='token_count', info=info))), file=stream)
+        self.record(number * 1000, f'resp_{number}', thread)
+        self.sample(number * 1000)
+
+    def seed_old_meter(self, **meta):
+        with journal('sid', self.root) as memory:
+            memory.db.execute('CREATE TABLE handoff_responses (digest BLOB PRIMARY KEY) WITHOUT ROWID')
+            memory.db.execute('INSERT INTO handoff_responses VALUES (?)', (sha256(b'response:resp_1').digest(),))
+            memory.meta.update(request_metered=True, request_source='token_usage_record', model_requests=1, **meta)
+
+    def test_mixed_usage_keeps_unpaired_totals_after_response_ids(self):
+        self.command('handoff config request 3 reserve-requests 1')
+        self.response(1)
+        for n in range(2, 11):
+            self.sample(n * 1000)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.assert_draft()
+        self.assertEqual(self.meta()['model_requests'], 10)
+        self.record(3000, 'late')
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertIn('model requests: 10 / 2', self.command('handoff status'))
+        self.assertEqual(self.event('Stop', last_assistant_message='done')['decision'], 'block')
+        self.assertEqual(self.meta()['handoff_trigger'], 'request')
+
+    def test_parent_response_does_not_disable_seven_local_totals(self):
+        self.command('handoff config request 3 reserve-requests 1')
+        self.response(1, thread='parent')
+        for n in range(2, 9):
+            self.sample(n * 1000)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.assertEqual(self.meta()['model_requests'], 7)
+        self.assertEqual(self.meta()['request_source'], 'token_count')
+        self.assert_draft()
+
+    def test_parent_echo_does_not_disable_local_totals_or_latch_parent_peak(self):
+        self.command('handoff config request 3 reserve-requests 1')
+        self.record(300000, 'parent-id', 'parent')
+        self.event('PostToolUse')
+        self.sample(300000, used=245000)
+        self.sample(1000)
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertIn('model requests: 1 / 2', self.command('handoff status'))
+        self.assertFalse(self.draft.exists())
+        self.sample(2000)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.assertEqual(self.event('Stop', last_assistant_message='done')['decision'], 'block')
+        self.assertEqual(self.meta()['handoff_trigger'], 'request')
+
+    def test_parent_sample_before_record_and_labelled_foreign_sample_are_excluded(self):
+        self.command('handoff config request 2 reserve-requests 1')
+        self.sample(1000, used=245000)
+        self.record(1000, 'parent-id', 'parent')
+        self.sample(2000, thread_id='parent')
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertFalse(self.draft.exists())
+        self.response(1)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.assertEqual(self.meta()['model_requests'], 1)
+
+    def test_old_response_digests_upgrade_without_replaying_messages_or_peaks(self):
+        self.command('handoff off')
+        self.command('off')
+        self.write('event_msg', type='user_message', message='paused prompt')
+        self.response(1)
+        self.sample(2000, used=245000)
+        self.usage(40000)
+        self.event('Stop')
+        self.seed_old_meter()
+        self.assertIn('model requests: 2 / 90', self.command('handoff on'))
+        self.command('on')
+        self.record(1000, None)
+        self.response(3)
+        self.assertEqual(self.event('Stop', turn_id='next'), {})
+        self.assertIn('model requests: 3 / 90', self.command('handoff status'))
+        self.assertNotIn('paused prompt', self.command('memory list'))
+
+    def test_meter_upgrade_keeps_reset_boundary_when_recovering_missed_totals(self):
+        self.command('handoff off')
+        self.command('handoff config request 3 reserve-requests 1')
+        self.response(1)
+        self.sample(2000)
+        self.event('Stop', last_assistant_message='previous cycle')
+        self.seed_old_meter(request_reset_at=1)
+        self.assertIn('model requests: 2 / 2', self.command('handoff on'))
+        self.assertEqual(self.event('PostToolUse', turn_id='new'), {})
+        self.sample(3000)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse', turn_id='new'))
+
+    def test_live_hook_upgrade_from_two_column_links_keeps_the_counter(self):
+        self.command('handoff off')
+        self.response(1)
+        self.event('Stop')
+        self.seed_old_meter()
+        with journal('sid', self.root) as memory:
+            memory.meta['request_metered'] = 2
+            memory.db.execute('''CREATE TABLE handoff_usage_links (
+                total BLOB, response BLOB, PRIMARY KEY(total, response)) WITHOUT ROWID''')
+            memory.db.execute('INSERT INTO handoff_usage_links VALUES (?, ?)',
+                              (sha256(b'total:1000').digest(), sha256(b'response:resp_1').digest()))
+        self.response(2)
+        self.assertIn('model requests: 2 / 90', self.command('handoff on'))
+        self.record(1000, None)
+        self.response(3)
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertEqual(self.meta()['model_requests'], 3)
+
+    def test_id_only_and_distinct_ids_with_equal_totals_survive_replay(self):
+        self.write('token_usage_record', thread_id='sid', response_id='first')
+        self.write('token_usage_record', thread_id='sid', response_id='first')
+        self.record(1000, 'first')
+        self.record(1000, 'second')
+        self.sample(1000)
+        self.record(1000, None)
+        self.event('PostToolUse')
+        self.assertEqual(self.event('Stop'), {})
+        self.assertEqual(self.meta()['model_requests'], 2)
+
+    def test_reused_response_id_counts_new_totals_once_across_both_cursors(self):
+        self.command('handoff config request 3 reserve-requests 1')
+        for n in range(1, 6):
+            self.record(n * 1000, 'reused')
+            self.sample(n * 1000)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.assertEqual(self.meta()['model_requests'], 5)
+        self.sample(2000)
+        self.record(1000, 'reused')
+        self.assertEqual(self.event('Stop', last_assistant_message='done')['decision'], 'block')
+        self.assertEqual(self.meta()['model_requests'], 5)
+
+    def test_reused_response_id_without_echo_also_counts_distinct_totals(self):
+        self.record(1000, 'reused')
+        self.record(1000, 'reused')
+        self.event('PostToolUse')
+        self.record(2000, 'reused')
+        self.event('PostToolUse')
+        self.assertEqual(self.meta()['model_requests'], 2)
+
+    def test_identified_response_replayed_without_id_never_arms_a_handoff(self):
+        self.command('handoff config request 3 reserve-requests 1')
+        self.response(1)
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.write('token_usage_record', thread_id='sid', thread_token_usage=dict(total_tokens=1000))
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertEqual(self.meta()['model_requests'], 1)
+        self.assertFalse(self.draft.exists())
+        self.assertEqual(self.event('Stop', last_assistant_message='done'), {})
+
+    def test_no_id_replay_does_not_recount_a_total_upgraded_to_an_id(self):
+        self.command('handoff config request 3 reserve-requests 1')
+        self.record(1000, None)
+        self.record(1000, 'identified')
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.record(1000, None)
+        self.assertEqual(self.event('PostToolUse'), {})
+        replacement = self.root / 'replacement'
+        replacement.write_bytes(self.log.read_bytes())
+        replacement.replace(self.log)
+        self.assertEqual(self.event('Stop', last_assistant_message='done'), {})
+        self.assertEqual(self.meta()['model_requests'], 1)
+        self.record(2000, None)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse', turn_id='next'))
+
+    def test_raising_request_cutoff_leaves_next_token_crossing_protected(self):
+        self.command('handoff config request 2 reserve-requests 1')
+        self.response(1)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        before = self.assert_draft()
+        self.command('handoff config request 100 reserve-requests 10')
+        self.write('event_msg', type='user_message', turn_id='t', message='new task after raising cutoff')
+        self.usage(238000)
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertEqual(self.meta()['handoff_pending_tokens'], 238000)
+        self.assertNotEqual(before, self.assert_draft('new task after raising cutoff'))
+        self.assertEqual(self.event('Stop', last_assistant_message='done')['decision'], 'block')
+        self.assertEqual(self.meta()['handoff_trigger'], 'token')
+
+    def test_restoring_request_cutoff_refreshes_once_with_latest_work(self):
+        self.command('handoff config request 2 reserve-requests 1')
+        self.response(1)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.command('handoff config request 5')
+        self.write('event_msg', type='agent_message', message='new work')
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.command('handoff config request 2')
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.assert_draft('new work')
+        self.command('handoff config attempts 2')
+        self.assertEqual(self.event('PostToolUse'), {})
+
+    def test_armed_handoff_preserves_request_checkpoint_and_manual_trigger(self):
+        self.command('handoff config request 2 reserve-requests 1')
+        self.command('handoff now')
+        self.response(1)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.assert_draft()
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertEqual(self.meta()['handoff_state'], 'armed')
+        self.assertEqual(self.meta()['handoff_attempts'], 0)
+        self.assertEqual(self.event('Stop', last_assistant_message='latest work')['decision'], 'block')
+        self.assert_draft('latest work')
+        self.assertEqual(self.meta()['handoff_trigger'], 'manual')
+        self.assertEqual(self.meta()['handoff_attempts'], 1)
+
+    def test_armed_handoff_refreshes_at_stop_without_a_tool(self):
+        self.command('handoff config request 2 reserve-requests 1')
+        self.command('handoff now')
+        self.response(1)
+        self.assertEqual(self.event('Stop', last_assistant_message='manual progress')['decision'], 'block')
+        self.assert_draft('manual progress')
+        self.assertEqual(self.meta()['handoff_trigger'], 'manual')
+
+    def test_arming_after_warning_keeps_draft_and_does_not_repeat_notice(self):
+        self.command('handoff config request 2 reserve-requests 1')
+        self.response(1)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.command('handoff now')
+        self.assert_draft()
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertEqual(self.event('Stop', last_assistant_message='manual work')['decision'], 'block')
+        self.assert_draft('manual work')
+
+    def test_manual_request_with_auto_off_protects_only_the_queued_handoff(self):
+        self.command('handoff off')
+        self.command('handoff config request 2 reserve-requests 1')
+        self.command('handoff now')
+        self.response(1)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.assert_draft()
+        self.assertIn('handoff: off', self.command('handoff status'))
+        self.assertEqual(self.event('Stop', last_assistant_message='queued work')['decision'], 'block')
+        self.assert_draft('queued work')
+        self.assertEqual(self.meta()['handoff_trigger'], 'manual')
+
+    def test_armed_handoff_saves_on_token_crossing(self):
+        self.command('handoff now')
+        self.usage(245000, 40000)
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_draft()
+        self.assertEqual(self.meta()['handoff_state'], 'armed')
+        self.assertEqual(self.event('Stop', last_assistant_message='manual work')['decision'], 'block')
+        self.assertEqual(self.meta()['handoff_trigger'], 'manual')
+
+    def test_deleted_request_draft_is_restored_without_another_notice(self):
+        self.command('handoff config request 2 reserve-requests 1')
+        self.response(1)
+        self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
+        self.draft.unlink()
+        self.response(2)
+        self.write('event_msg', type='agent_message', message='recovered password=secret_value')
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assertEqual(self.meta()['model_requests'], 2)
+        self.assertNotIn('secret_value', self.assert_draft('recovered'))
+        self.assertEqual(self.meta()['handoff_attempts'], 0)
+        with patch('codex_session_controls.lifecycle.sync', wraps=sync) as full_sync:
+            self.assertEqual(self.event('PostToolUse'), {})
+            full_sync.assert_not_called()
+
+    def test_deleted_token_draft_is_restored_while_peak_is_pending(self):
+        self.usage(245000)
+        self.event('PostToolUse')
+        self.draft.unlink()
+        self.usage(40000)
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_draft()
+        self.assertEqual(self.meta()['handoff_pending_tokens'], 245000)
+
+    def test_compact_restart_recreates_missing_precompact_draft(self):
+        self.event('PreCompact')
+        self.draft.unlink()
+        self.assertNotIn(str(self.draft), self.command('handoff status'))
+        self.event('SessionStart', source='compact')
+        self.assert_draft()
 
     def test_long_turn_request_guard_warns_and_saves_before_stop(self):
         for n in range(1, 90):
@@ -117,12 +394,8 @@ class HandoffEventTests(unittest.TestCase):
 
     def test_request_guard_legacy_totals_replay_and_compaction(self):
         self.command('handoff config request 3 reserve-requests 1')
-        def sample(n):
-            with self.log.open('a') as stream:
-                info = dict(total_token_usage=dict(total_tokens=n), last_token_usage=dict(total_tokens=20))
-                print(json.dumps(dict(type='event_msg', payload=dict(type='token_count', info=info))), file=stream)
-        sample(20)
-        sample(20)
+        self.sample(20, used=20)
+        self.sample(20, used=20)
         self.event('PreCompact')
         self.event('SessionStart', source='compact')
         replacement = self.root / 'replacement'
@@ -130,7 +403,7 @@ class HandoffEventTests(unittest.TestCase):
         replacement.replace(self.log)
         self.assertEqual(self.event('PostToolUse'), {})
         self.assertIn('model requests: 1 / 2', self.command('handoff status'))
-        sample(40)
+        self.sample(40, used=20)
         self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
         self.assertEqual(self.event('Stop', last_assistant_message='done')['decision'], 'block')
 
