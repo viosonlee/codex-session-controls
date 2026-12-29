@@ -138,6 +138,21 @@ python3 -m codex_session_controls.cli command SESSION_ID memory search WebSocket
 python3 -m codex_session_controls.cli benchmark
 ```
 
+## Read-only MCP history tools
+
+Start the stdio server for a session with
+
+```sh
+python3 -m codex_session_controls.cli mcp SESSION_ID
+```
+
+The server implements `initialize`, `tools/list` and read-only `tools/call`
+requests for history questions, search, event pages, ranges, files, tools,
+errors, statistics and authorized sessions. It uses the same query and access
+checks as the CLI. Grant, revoke, archive and memory mutation commands are not
+exposed. Standard `Content-Length` framing is supported, and newline-delimited
+JSON requests are accepted for local tests.
+
 ## Local history queries
 
 Use `:cs history` in the TUI or `python3 -m codex_session_controls.cli command SESSION_ID history ...`.
@@ -288,7 +303,9 @@ its own prompt without additional recall.
   from retrieval and restoration. Codex retains its own transcript.
 - Search uses SQLite FTS5 ranking, identifier tokens and Chinese bigrams.
   Python builds without FTS5 scan messages directly. The synthetic benchmark
-  measures top-three retrieval across 1,000 turns and 20 local checkpoints.
+  measures top-three retrieval across 1,000 turns and 20 local checkpoints,
+  initial and incremental history sync, query percentiles, index size, a scan
+  baseline and the UTF-8 size of a history result.
 - Snapshots store references to the original goal, latest request, progress and
   keyword-selected decisions, constraints and pending work. The recent window
   considers up to two messages per requested reply, capped at 50 messages.

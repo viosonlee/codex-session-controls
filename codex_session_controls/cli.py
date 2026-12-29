@@ -27,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     current.add_argument('args', nargs=argparse.REMAINDER)
     sub.add_parser('doctor', help='inspect hook registration and local storage')
     sub.add_parser('benchmark', help='run a synthetic retrieval benchmark')
+    mcp = sub.add_parser('mcp', help='serve read-only history tools over MCP stdio')
+    mcp.add_argument('session_id', nargs='?', default=os.getenv('CODEX_THREAD_ID'))
     index = sub.add_parser('sync', help='index local history for a client without hooks')
     index.add_argument('session_id', nargs='?', default=os.getenv('CODEX_THREAD_ID'))
     index.add_argument('--transcript', type=Path)
@@ -59,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     if not sid:
         parser.error('missing CODEX_THREAD_ID, use command SESSION_ID ...')
     try:
+        if args.command == 'mcp':
+            from .mcp import serve
+            return serve(sid, session_controls_home())
         if args.command == 'status':
             print(load_state(sid, session_controls_home()).to_dict())
         elif args.command == 'sync':

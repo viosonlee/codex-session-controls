@@ -1,6 +1,6 @@
 # Codex Session Controls 历史原文召回与跨会话交接实施指南
 
-> 前五阶段已实现 JSONL 事件采集、本会话查询、自然语言召回、逐项授权的跨会话继承和可选归档。MCP 工具仍为拟议功能。当前可用命令见 [README](../README.md)。
+> 前七阶段已实现 JSONL 事件采集、本会话查询、自然语言召回、逐项授权的跨会话继承、可选归档、只读 MCP 工具和离线基准。当前可用命令见 [README](../README.md)。
 
 ## 1. 目标与边界
 
@@ -215,3 +215,15 @@ python3 -B -m unittest discover -s tests -v
 
 新增的 [test_history_archive.py](../tests/test_history_archive.py) 使用合成日志验证默认关闭、脱敏、原文
 缺失、损坏检测、长 Unicode 分页、暂停、遗忘、清理、授权、撤销、归档错误查询和继承回显过滤。历史测试 74 项、完整回归 168 项通过。
+
+### 第六阶段的实现和验证
+
+[mcp.py](../codex_session_controls/mcp.py) 提供一个无外部依赖的只读 MCP stdio 适配器。它只暴露历史问题、搜索、正文分页、范围、文件、工具、错误、统计和已授权会话工具，直接调用
+`history_query.run`，因此沿用相同的来源校验、脱敏、分页、归档降级和跨会话授权。工具调用不包含 grant、revoke、archive 或 memory 写入入口。
+服务端支持标准 `Content-Length` 帧，也接受换行分隔的 JSON 方便本地测试。`codex_session_controls.cli mcp SESSION_ID` 启动当前会话的服务。
+`tests/test_mcp.py` 验证初始化、工具清单、CLI 一致性、拒绝未授权来源和 stdio 帧。
+
+### 第七阶段的实现和验证
+
+`benchmark_metrics()` 在临时合成会话中测量 2,001 个事件的首次与增量同步耗时、历史查询 p50 和 p95、前 3 条命中次数、SQLite 索引大小、普通消息扫描基线和 UTF-8 注入字节数。
+原有 `benchmark` 文本输出保留，并附带可解析的 JSON 指标。`tests/test_benchmark.py` 检查这些维度和基本质量关系。
