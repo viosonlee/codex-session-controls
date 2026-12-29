@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Reduced the built-in handoff threshold to 90 turns. The one-turn reserve puts the trigger at 89 completed turns. Saved settings remain unchanged.
+- Fixed MCP file path filtering and matched each stdio reply to the request's framing.
+- Corrected history benchmark scoring, event counts and hook byte measurements. Added long-output and cross-session checks including revocation.
+- Prioritized verified rollouts and reused one read-only archive connection per source per query. Fallback rejects stale records whose original line no longer matches the index.
+
 ## 0.2.0
 
 - Added automatic session initialization, local SQLite history, scoped notes, Chinese and code search, and pinned-rule injection.

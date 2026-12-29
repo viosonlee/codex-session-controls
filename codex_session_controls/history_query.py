@@ -12,7 +12,7 @@ import sqlite3
 import stat
 
 from .history_access import DENIED, access, readonly
-from .archive import read_event
+from .archive import ArchiveReader
 from .memory import excerpt, terms
 from .redaction import redact
 from .state import session_path
@@ -97,6 +97,7 @@ class Sources:
         self.session = session
         self.root = root
         self.files = {}
+        self.archive = None
 
     def _open(self, row):
         path = Path(row['path'])
@@ -127,47 +128,44 @@ class Sources:
         item = {k: row[k] for k in ('id', 'kind', 'created', 'integrity', 'tool_name', 'call_id')}
         item.update(source='changed', redacted=False, text='')
 
-        def use_archive() -> bool:
-            archived = read_event(self.root, self.session, row['id'], row['generation']) if self.root else None
-            if archived is None:
-                return False
-            # Inherited CLI responses are untrusted transport data. They must
-            # stay unavailable even when the rollout itself has disappeared.
-            if item['kind'] == 'tool_result' and _INHERITED.search(archived['text']):
-                item['source'] = 'unavailable'
-                return True
-            item.update(source='archive', archived=True, redacted=bool(archived.get('redacted')),
-                        integrity=archived['integrity'], text=archived['text'])
-            return True
-
         generation = row['generation']
         if generation not in self.files:
             self.files[generation] = self._open(row)
         stream = self.files[generation]
         if isinstance(stream, str):
             item['source'] = stream
-            use_archive()
-            return item
+            return self._fallback(row, item)
         start, end = row['offset'], row['end_offset']
         if not row['start_offset'] <= start < end <= row['boundary']:
-            use_archive()
-            return item
+            return self._fallback(row, item)
         try:
             stream.seek(start)
             raw = stream.read(end - start)
             if not raw.endswith(b'\n') or sha256(raw).hexdigest() != row['line_sha256']:
                 raise ValueError('history source changed')
             body = _text(json.loads(raw)['payload'], row['field'])
-            # A CLI response can itself be recorded as a local tool result.
-            # Never let that copy outlive the source grant or serve stale text.
-            if item['kind'] == 'tool_result' and _INHERITED.search(body):
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            return self._fallback(row, item)
+        if item['kind'] == 'tool_result' and _INHERITED.search(body):
+            item['source'] = 'unavailable'
+            return item
+        safe = redact(body)
+        item.update(source='rollout', redacted=body != safe, text=safe)
+        return item
+
+    def _fallback(self, row, item: dict) -> dict:
+        if self.root is None:
+            return item
+        if self.archive is None:
+            self.archive = ArchiveReader(self.stack, self.root, self.session)
+        archived = self.archive.read(row['id'], row['generation'], indexed=row)
+        if archived is not None:
+            # A CLI echo must never outlive its grant, including on archive fallback.
+            if item['kind'] == 'tool_result' and _INHERITED.search(archived['text']):
                 item['source'] = 'unavailable'
                 return item
-            safe = redact(body)
-            item.update(source='rollout', redacted=body != safe, text=safe)
-        except (OSError, KeyError, TypeError, ValueError, RecursionError):
-            pass
-        use_archive()
+            item.update(source='archive', archived=True, redacted=bool(archived['redacted']),
+                        integrity=archived['integrity'], text=archived['text'])
         return item
 
 

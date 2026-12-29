@@ -74,6 +74,57 @@ class MCPTests(unittest.TestCase):
         self.assertTrue(denied['result']['isError'])
         self.assertIn('access denied', denied['result']['content'][0]['text'])
 
+    def test_files_filtered_path_and_paging_match_cli(self):
+        for i, path in enumerate(('目录/main app.py', 'other.py', '目录/main app.py')):
+            self.add('response_item', type='function_call', name='read_file', call_id=str(i),
+                     arguments=json.dumps({'path': path}))
+        with journal('one', self.root) as memory:
+            sync(memory, self.log, 'one')
+        for args, command, count in (
+                ({}, 'files', 3),
+                ({'path': '目录/main app.py'}, 'file "目录/main app.py"', 2),
+                ({'path': 'absent.py'}, 'file absent.py', 0),
+                ({'path': '目录/main app.py', 'limit': 1, 'cursor': 1, 'session': 'one'},
+                 'file "目录/main app.py" --limit 1 --cursor 1 --session one', 1)):
+            with self.subTest(command=command):
+                expected = json.loads(execute_command('one', 'history ' + command, self.root))
+                self.assertEqual(len(expected['items']), count)
+                response = self.call('history_files', args)
+                self.assertFalse(response['result'].get('isError'))
+                self.assertEqual(self.payload(response), expected)
+
+    def test_authorized_pages_and_revocation_match_cli(self):
+        self.add('response_item', type='function_call', name='read_file', call_id='x',
+                 arguments=json.dumps({'path': 'main.py'}))
+        with journal('one', self.root) as memory:
+            sync(memory, self.log, 'one')
+
+        def remote(name, args):
+            return handle_request({'jsonrpc': '2.0', 'id': 17, 'method': 'tools/call',
+                                   'params': {'name': name, 'arguments': args}}, 'two', self.root)
+
+        execute_command('two', 'history grant one', self.root)
+        for name, args, cmd in (
+                ('history_files', {'session': 'one', 'path': 'main.py'}, 'file main.py --session one'),
+                ('history_show', {'id': 'one#1', 'limit': 2}, 'show one#1 --limit 2'),
+                ('history_show', {'id': 'one#1', 'limit': 2, 'cursor': 2}, 'show one#1 --limit 2 --cursor 2')):
+            response = remote(name, args)
+            self.assertFalse(response['result'].get('isError'))
+            self.assertEqual(self.payload(response), json.loads(execute_command('two', 'history ' + cmd, self.root)))
+        execute_command('two', 'history revoke one', self.root)
+        for name, args in (('history_files', {'session': 'one', 'path': 'main.py'}),
+                           ('history_show', {'id': 'one#1', 'cursor': 2})):
+            denied = remote(name, args)['result']
+            self.assertTrue(denied['isError'])
+            self.assertIn('access denied', denied['content'][0]['text'])
+
+    def test_newline_stdio_returns_one_json_line_per_request(self):
+        source = io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+                            b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+        target = io.BytesIO()
+        self.assertEqual(serve('one', self.root, reader=source, writer=target), 0)
+        self.assertEqual([json.loads(line)['id'] for line in target.getvalue().splitlines()], [1, 2])
+
     def test_framed_stdio_round_trip(self):
         request = json.dumps({'jsonrpc': '2.0', 'id': 9, 'method': 'ping'}).encode()
         source = io.BytesIO(f'Content-Length: {len(request)}\r\n\r\n'.encode() + request)

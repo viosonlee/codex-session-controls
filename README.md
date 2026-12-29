@@ -68,7 +68,7 @@ sending it to the model:
 :cs handoff status          # show thresholds and current state
 :cs handoff now             # request a handoff after the next normal reply
 :cs handoff on|off
-:cs handoff config token 250000 turn 100 reserve-tokens 12000 reserve-turns 1 attempts 1
+:cs handoff config token 250000 turn 90 reserve-tokens 12000 reserve-turns 1 attempts 1
 :cs handoff show            # recover or preview the current handoff
 :cs handoff reset           # restart turn counting and handoff evidence, not history
 
@@ -150,8 +150,9 @@ The server implements `initialize`, `tools/list` and read-only `tools/call`
 requests for history questions, search, event pages, ranges, files, tools,
 errors, statistics and authorized sessions. It uses the same query and access
 checks as the CLI. Grant, revoke, archive and memory mutation commands are not
-exposed. Standard `Content-Length` framing is supported, and newline-delimited
-JSON requests are accepted for local tests.
+exposed. The server replies in the same format as each request, either
+newline-delimited JSON or a `Content-Length` frame. Use `history_files` without
+a path to list operations or supply `path` to filter by the recorded filename.
 
 ## Local history queries
 
@@ -303,9 +304,16 @@ its own prompt without additional recall.
   from retrieval and restoration. Codex retains its own transcript.
 - Search uses SQLite FTS5 ranking, identifier tokens and Chinese bigrams.
   Python builds without FTS5 scan messages directly. The synthetic benchmark
-  measures top-three retrieval across 1,000 turns and 20 local checkpoints,
-  initial and incremental history sync, query percentiles, index size, a scan
-  baseline and the UTF-8 size of a history result.
+  reports message retrieval across 1,000 turns and 20 local checkpoints, then
+  tests history separately in fresh temporary sessions. The history score counts
+  four distinct targets covering Chinese, a code identifier, the end of a long
+  tool result and a granted source. Each full session and event reference must
+  appear in the first three results on all five runs. The 20 timings determine
+  p50 and p95. Denial before granting and after revocation is reported separately.
+  The benchmark also reports primary-session event count and SQLite file size,
+  initial and incremental sync time, a message-only scan baseline, and UTF-8
+  bytes in the prompt hook's actual `additionalContext`. With
+  `CODEX_SESSION_CONTROLS_HISTORY=0`, the history section reports `enabled: false`.
 - Snapshots store references to the original goal, latest request, progress and
   keyword-selected decisions, constraints and pending work. The recent window
   considers up to two messages per requested reply, capped at 50 messages.
@@ -321,8 +329,10 @@ its own prompt without additional recall.
 - Automatic handoff is off for new sessions until enabled with `:cs handoff on`.
   Tune token/turn thresholds, reserves and attempts with `:cs handoff config`.
   Replaced handoffs are archived under `handoffs/history/<session-id>/`.
-- Handoff defaults to a 250,000-token threshold and a 100-turn threshold. It
-  reserves 12,000 tokens and one turn for the final response. The first `Stop`
+- Handoff defaults to a 250,000-token threshold and a 90-turn threshold. It
+  reserves 12,000 tokens and one turn for the final response. Existing saved
+  settings stay in effect. Use `:cs handoff config turn 90` to update only the
+  current session's turn threshold without resetting its count. The first `Stop`
   near either limit returns a continuation instruction. The next `Stop`
   checks unique markers, the title, 11 ordered sections, three progress
   subsections, nonempty content and the frozen recall settings and session ID.
@@ -346,7 +356,7 @@ its own prompt without additional recall.
   the hook requests manual recovery with `:cs handoff show` instead of blocking
   or shortening rules. The frozen local evidence is unchanged.
 - `:cs handoff status` shows both `epoch turns` (turns since the last reset
-  against the trigger cutoff, normally 99) and `session turns` (the cumulative
+  against the trigger cutoff, normally 89) and `session turns` (the cumulative
   total). `:cs handoff reset` syncs available history before setting the new
   turn and message baselines. Until there is new work, `:cs handoff show`
   reports an empty period. Previews, manual and automatic handoffs use only

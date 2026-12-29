@@ -60,6 +60,51 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual([row[0] for row in rows], ['你好 [REDACTED]', '结果🧪'])
         self.assertNotIn(b'archive-secret', self.archive_db().read_bytes())
 
+    def test_verified_rollout_takes_precedence_without_reading_the_archive(self):
+        self.add(type='agent_message', message='优先使用原日志')
+        self.sync()
+        self.command('history archive on')
+        with patch('codex_session_controls.archive.archive_path') as fallback:
+            item = json.loads(self.command('history show 1'))
+            self.assertEqual(item['source'], 'rollout')
+            self.assertEqual(json.loads(self.command('history stats'))['archived'], 0)
+            fallback.assert_not_called()
+        self.log.write_bytes(self.log.read_bytes().replace('优先'.encode(), '变更'.encode()))
+        item = json.loads(self.command('history show 1'))
+        self.assertEqual(item['source'], 'archive')
+        self.assertEqual(item['text'], '优先使用原日志')
+
+    def test_fallback_reuses_one_readonly_connection_only_within_a_query(self):
+        for i in range(5):
+            self.add(type='agent_message', message=f'历史记录 {i}')
+        self.sync()
+        self.command('history archive on')
+        self.log.unlink()
+        with patch('sqlite3.connect', wraps=sqlite3.connect) as connect:
+            page = json.loads(self.command('history search 历史记录'))
+            self.assertEqual(len(page['items']), 5)
+            calls = [c for c in connect.call_args_list if '/archives/' in str(c.args[0])]
+            self.assertEqual(len(calls), 1)
+            self.assertIn('mode=ro', str(calls[0].args[0]))
+        with closing(sqlite3.connect(self.archive_db())) as db, db:
+            db.execute("UPDATE archive_events SET text='changed' WHERE id=2")
+        page = json.loads(self.command('history search 历史记录'))
+        self.assertEqual({i['id'] for i in page['items']}, {1, 3, 4, 5})
+        self.assertEqual(page['unavailable'], 1)
+
+    def test_recreated_index_does_not_use_stale_archive_with_same_event_number(self):
+        self.add(type='agent_message', message='old result')
+        self.sync()
+        self.command('history archive on')
+        self.command('history archive off')
+        (self.root / 'sessions' / 'one.sqlite3').unlink()
+        self.log.write_bytes(self.log.read_bytes().replace(b'old result', b'new result'))
+        self.sync()
+        self.log.unlink()
+        item = json.loads(self.command('history show 1'))
+        self.assertEqual(item['source'], 'missing')
+        self.assertEqual(item['text'], '')
+
     def test_missing_rollout_reads_verified_archive_with_unicode_pages_and_search(self):
         body = '开头🧪\n' + '数据库\t行 ' * 900
         self.add(type='function_call_output', call_id='x', output=body)

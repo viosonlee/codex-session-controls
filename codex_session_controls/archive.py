@@ -6,7 +6,7 @@ event can leave a durable tombstone behind.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 from hashlib import sha256
 import json
 import os
@@ -14,6 +14,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from .history_access import readonly
 from .redaction import REDACTION_VERSION, redact
 from .state import session_path
 from .transcript import _content_text as _rollout_content_text
@@ -223,23 +224,44 @@ def _valid_archive_row(row: sqlite3.Row, source: sqlite3.Row | None = None,
             and _record_hash(value) == row['record_sha256'])
 
 
-def read_event(root: Path, session_id: str, event_id: int,
-               generation: int | None = None) -> dict[str, Any] | None:
-    path = archive_path(root, session_id)
-    if not path.is_file() or path.is_symlink():
-        return None
-    try:
-        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            row = db.execute('SELECT * FROM archive_events WHERE id=?', (event_id,)).fetchone()
-            source = (db.execute('SELECT * FROM archive_sources WHERE generation=?',
-                                 (row['generation'],)).fetchone() if row else None)
-            if (not row or (generation is not None and row['generation'] != generation)
-                    or not _valid_archive_row(row, source, session_id)):
+class ArchiveReader:
+    """One read-only snapshot for fallback reads from a single source in one query."""
+
+    def __init__(self, stack: ExitStack, root: Path, session_id: str):
+        self.session_id = session_id
+        self.db = None
+        path = archive_path(root, session_id)
+        try:
+            if path.is_file() and not path.is_symlink():
+                self.db = stack.enter_context(readonly(path))
+        except (OSError, sqlite3.Error):
+            pass
+
+    def read(self, event_id: int, generation: int | None = None,
+             *, indexed: sqlite3.Row | None = None) -> dict[str, Any] | None:
+        if self.db is None:
+            return None
+        try:
+            row = self.db.execute('SELECT * FROM archive_events WHERE id=?', (event_id,)).fetchone()
+            if not row or (generation is not None and row['generation'] != generation):
+                return None
+            # Rebuilding a session index can reuse both generation and event numbers.
+            if indexed is not None and any(row[k] != indexed[k] for k in (
+                    'offset', 'end_offset', 'line_sha256', 'field', 'kind')):
+                return None
+            source = self.db.execute('SELECT * FROM archive_sources WHERE generation=?',
+                                     (row['generation'],)).fetchone()
+            if not _valid_archive_row(row, source, self.session_id):
                 return None
             return dict(row)
-    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
-        return None
+        except (OSError, sqlite3.Error, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
+
+
+def read_event(root: Path, session_id: str, event_id: int,
+               generation: int | None = None) -> dict[str, Any] | None:
+    with ExitStack() as stack:
+        return ArchiveReader(stack, root, session_id).read(event_id, generation)
 
 
 def purge(memory, ids: list[int]) -> None:

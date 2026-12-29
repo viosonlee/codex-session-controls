@@ -680,7 +680,7 @@ class HandoffTests(unittest.TestCase):
         log.write_text(json.dumps({'type': 'event_msg', 'payload': {
             'type': 'agent_message', 'message': 'legacy reply'}}) + '\n')
         status = execute_command('sid', 'handoff reset', self.root)
-        self.assertIn('epoch turns: 0 / 99 (fallback)', status)
+        self.assertIn('epoch turns: 0 / 89 (fallback)', status)
         self.assertIn('session turns: 1 (fallback)', status)
         with journal('sid', self.root) as memory:
             self.assertEqual(memory.meta['turn_count_quality'], 'fallback')
@@ -708,7 +708,20 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result.get('decision'), 'block')
         self.assertIn('trigger: token_and_turn', execute_command('sid', 'handoff status', self.root))
 
-    def test_turn_id_deduplicates_retries_and_99_turns_triggers(self):
+    def test_default_handoff_reserves_last_of_90_turns(self):
+        self.assertIn('250000 tokens/90 turns', execute_command('sid', 'default', self.root))
+        status = execute_command('sid', 'handoff on', self.root)
+        self.assertIn('turn threshold: 90', status)
+        self.assertIn('turns remaining: 89', status)
+        with journal('sid', self.root) as memory:
+            for i in range(87):
+                memory.add('assistant', f'answer {i}', f't{i}')
+        self.assertEqual(self.stop('t87'), {})
+        self.assertIn('turns remaining: 1', execute_command('sid', 'handoff status', self.root))
+        self.assertEqual(self.stop('t88')['decision'], 'block')
+        self.assertIn('trigger: turn', execute_command('sid', 'handoff status', self.root))
+
+    def test_turn_id_deduplicates_retries_and_respects_explicit_100_turns(self):
         self.policy(token_threshold=1000000, turn_threshold=100, reserve_turns=1)
         for turn in ('a', 'b'):
             with journal('sid', self.root) as memory:
@@ -717,11 +730,12 @@ class HandoffTests(unittest.TestCase):
                 memory.add('assistant', f'retry {turn}', turn)
         with journal('sid', self.root) as memory:
             self.assertEqual(memory.turn_stats()[0], 2)
-        for index in range(97):
-            with journal('sid', self.root) as memory:
+            for index in range(95):
                 turn = f't{index}'
                 memory.add('user', f'prompt {turn}', turn)
                 memory.add('assistant', f'answer {turn}', turn)
+        self.assertEqual(self.stop('penultimate'), {})
+        self.assertIn('epoch turns: 98 / 99', execute_command('sid', 'handoff status', self.root))
         result = handle({'hook_event_name': 'Stop', 'session_id': 'sid',
                          'last_assistant_message': 'final', 'turn_id': 'last'}, self.root)
         self.assertEqual(result['decision'], 'block')

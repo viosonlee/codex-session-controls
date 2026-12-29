@@ -7,7 +7,6 @@ implementations.
 """
 from __future__ import annotations
 
-from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -176,7 +175,7 @@ def _command(name: str, args: dict[str, Any]) -> list[str]:
     if name == "history_files" and "path" in args:
         if not isinstance(args["path"], str):
             raise ValueError("path must be a string")
-        parts.append(args["path"])
+        parts = ["file", args["path"]]
     if name not in {"history_stats", "history_sessions"}:
         _append_options(parts, args, selected=session)
     elif session is not None and name == "history_stats":
@@ -237,11 +236,12 @@ def handle_request(request: dict[str, Any], session_id: str, root: Path,
         return {"jsonrpc": "2.0", "id": request_id, "result": _tool_error(str(exc))}
 
 
-def _read_message(stream: BinaryIO) -> dict[str, Any] | None:
+def _read_message(stream: BinaryIO) -> tuple[dict[str, Any], bool] | None:
     first = stream.readline()
     if not first:
         return None
-    if first.lower().startswith(b"content-length:"):
+    framed = first.lower().startswith(b"content-length:")
+    if framed:
         try:
             length = int(first.split(b":", 1)[1].strip())
         except (ValueError, IndexError):
@@ -254,28 +254,32 @@ def _read_message(stream: BinaryIO) -> dict[str, Any] | None:
     else:
         body = first
     value = json.loads(body)
-    return value if isinstance(value, dict) else None
+    return (value, framed) if isinstance(value, dict) else None
 
 
-def _write_message(stream: BinaryIO, value: dict[str, Any]) -> None:
+def _write_message(stream: BinaryIO, value: dict[str, Any], framed: bool) -> None:
     body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    stream.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    if framed:
+        stream.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    else:
+        stream.write(body + b"\n")
     stream.flush()
 
 
 def serve(session_id: str, root: Path, *, reader: BinaryIO | None = None,
           writer: BinaryIO | None = None, cwd: Path | None = None) -> int:
-    """Serve framed JSON-RPC messages until stdin closes."""
+    """Reply using the request's framing until stdin closes."""
     source = reader or sys.stdin.buffer
     target = writer or sys.stdout.buffer
     while True:
-        request = _read_message(source)
-        if request is None:
+        message = _read_message(source)
+        if message is None:
             return 0
+        request, framed = message
         try:
             response = handle_request(request, session_id, root, cwd)
         except (ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
             response = {"jsonrpc": "2.0", "id": request.get("id"),
                         "error": {"code": -32600, "message": str(exc)}}
         if response is not None:
-            _write_message(target, response)
+            _write_message(target, response, framed)
