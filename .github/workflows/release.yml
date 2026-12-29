@@ -2,7 +2,7 @@ name: Publish Codex Session Controls 0.3.0
 
 on:
   push:
-    tags: ['v0.3.0']
+    branches: ['release/v0.3.0']
 
 permissions:
   contents: write
@@ -11,16 +11,20 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      RELEASE_TAG: v0.3.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/v0.3.0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
       - name: Verify version and run tests
         run: |
-          test "$(python -m codex_session_controls.cli --version)" = "codex-session-controls ${GITHUB_REF_NAME#v}"
+          test "$(git rev-parse HEAD)" = "85841fde499c2ee5092985289f5c328855cc3b90"
+          test "$(python -m codex_session_controls.cli --version)" = "codex-session-controls ${RELEASE_TAG#v}"
           python -B -m unittest discover -s tests
       - name: Build and check the installed wheel
         run: |
@@ -28,7 +32,7 @@ jobs:
           python -m build
           python -m venv "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/bin/python" -m pip install --no-index dist/*.whl
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           test -f "dist/codex_session_controls-$version-py3-none-any.whl"
           test -f "dist/codex_session_controls-$version.tar.gz"
           (cd "$RUNNER_TEMP" && test "$(check/bin/codex-session-controls --version)" = "codex-session-controls $version")
@@ -39,6 +43,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" \
-            --title "Codex Session Controls $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" \
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"; then exit 0; fi
+          gh release create "$RELEASE_TAG" --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "Codex Session Controls $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md" \
             dist/*.whl dist/*.tar.gz dist/SHA256SUMS
