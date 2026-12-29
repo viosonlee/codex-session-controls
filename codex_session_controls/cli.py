@@ -8,6 +8,7 @@ import shlex
 import sqlite3
 import sys
 
+from . import __version__
 from .commands import CommandError, execute_command
 from .archive import archive_sync
 from .install import install, uninstall
@@ -18,6 +19,7 @@ from .transcript import find_rollout, sync
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="codex-session-controls", description="Per-session controls for Codex")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("install", help="merge the session-controls hook into Codex hooks.json")
     sub.add_parser("uninstall", help="remove only the session-controls hook from hooks.json")

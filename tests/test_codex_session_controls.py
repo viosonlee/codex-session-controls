@@ -7,12 +7,21 @@ import sys
 import tempfile
 import unittest
 
+from codex_session_controls import __version__
 from codex_session_controls.commands import CommandError, execute_command, parse_command
 from codex_session_controls.install import hook_command, install, registered, uninstall
 from codex_session_controls.state import load_state, session_controls_home, session_path
 
 
 class CommandTests(unittest.TestCase):
+    def test_cli_reports_package_version_without_a_session(self):
+        env = os.environ.copy()
+        env.pop('CODEX_THREAD_ID', None)
+        output = subprocess.check_output(
+            [sys.executable, '-B', '-m', 'codex_session_controls.cli', '--version'],
+            env=env, text=True)
+        self.assertEqual(output.strip(), f'codex-session-controls {__version__}')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

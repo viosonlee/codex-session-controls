@@ -1,7 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
+### Upgrade
+
+Run `python3 -m codex_session_controls.cli install` from the updated checkout.
+Review the seven handlers in `/hooks`, including PostToolUse, Interrupt and
+SessionEnd. Use `:cs` for commands. The former `:vcc` prefix now passes
+through as ordinary prompt text. Automatic handoff and archiving remain
+off by default. Enable handoff for the current session with `:cs handoff on`.
+
+### Changes
+
+- Preserved handoff threshold crossings across compaction, recording pauses and batches of token samples. Added masked recovery drafts during long turns, compaction, interruption and exit.
+- Added per-session hook diagnostics, a CLI version check and pending token and draft details in handoff status.
+- Masked split sensitive fields in older journal entries and archive fallbacks before searching, paging or exporting evidence.
+- Protected history archives from cleanup without a matching index and rolled back rebuilds when a reused ID lacks a verified replacement.
+- Checked every lineage grant and intermediate index when granting or reading inherited history.
+- Made archive rebuilds roll back if any verified copy would be lost. Fixed multipart text masking and paging, support for legacy indexes, and policy reporting before the first sync and after disabling archiving.
+- Rejected handoff reserves that reach their thresholds and honored the configured attempt limit for missing or invalid replies.
+- Allowed duplicate note text under different keys and restoring earlier values as new revisions.
 - Reduced the built-in handoff threshold to 90 turns. The one-turn reserve puts the trigger at 89 completed turns. Saved settings remain unchanged.
 - Fixed MCP file path filtering and matched each stdio reply to the request's framing.
 - Corrected history benchmark scoring, event counts and hook byte measurements. Added long-output and cross-session checks including revocation.

@@ -1,0 +1,4 @@
+include CHANGELOG.md
+include docs/history-recall-plan.md
+include .agents/skills/codex-history-recall/SKILL.md
+include .agents/skills/codex-session-handoff/SKILL.md

@@ -12,10 +12,11 @@ from pathlib import Path
 import sys
 from typing import Any, BinaryIO
 
+from . import __version__
 from .history_query import run
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "codex-session-controls-history", "version": "0.2.0"}
+SERVER_INFO = {"name": "codex-session-controls-history", "version": __version__}
 
 
 def _schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:

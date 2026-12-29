@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from codex_session_controls import __version__
 from codex_session_controls.commands import execute_command
 from codex_session_controls.mcp import handle_request, serve
 from codex_session_controls.memory import journal
@@ -52,6 +53,7 @@ class MCPTests(unittest.TestCase):
                                'params': {'protocolVersion': '2024-11-05'}},
                               'one', self.root)
         self.assertEqual(init['result']['protocolVersion'], '2024-11-05')
+        self.assertEqual(init['result']['serverInfo']['version'], __version__)
         listed = handle_request({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list',
                                  'params': {}}, 'one', self.root)
         names = {item['name'] for item in listed['result']['tools']}

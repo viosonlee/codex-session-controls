@@ -12,8 +12,8 @@ Codex Session Controls adds local, session-scoped memory to Codex using Python
   Excerpts include source IDs and timestamps and consume context tokens.
 - Installs and removes only its own hook entry, preserving unrelated hooks.
 - Can check for and fast-forward to updates from the configured Git `origin`.
-- Produces a final, copyable `SESSION_HANDOFF` before the configured token or
-  turn limit and stores a recovery copy under `session-controls/handoffs/`.
+- Requests a final, copyable `SESSION_HANDOFF` at a normal reply boundary.
+  Saves local recovery drafts during long tasks, compaction and shutdown.
 
 New sessions default to `hybrid 75 80 keep 20` with automatic recall. Explicit
 defaults and existing per-session settings take precedence. The first regular
@@ -30,11 +30,29 @@ From a checkout of this repository:
 python3 -m codex_session_controls.cli install
 ```
 
-Run install again when upgrading from 0.1. It also removes the former
-`codex_vcc/hook.py` handler for the same checkout and interpreter.
-Review the four handlers in Codex
-with `/hooks` (UserPromptSubmit, SessionStart, Stop and PreCompact). Codex skips
-untrusted hooks. Check registration with `python3 -m codex_session_controls.cli doctor`.
+When upgrading from 0.1 or the four-hook version, rerun the same install
+command. It also removes the former `codex_vcc/hook.py` handler for the
+same checkout and interpreter. Use `:cs` for commands. The old `:vcc`
+prefix now passes through to Codex as an ordinary message.
+Review the seven handlers in Codex with `/hooks`. They are UserPromptSubmit,
+SessionStart, Stop, PreCompact, PostToolUse, Interrupt and SessionEnd.
+Codex skips untrusted hooks. Check registration with
+`python3 -m codex_session_controls.cli doctor`. The command lists the most
+recent successful event times and the last hook failure type and time for
+this session. Use `/hooks` to check trust separately.
+
+Codex remembers trust for each user hook across sessions in the same
+`CODEX_HOME`. Review new or changed definitions in `/hooks`, including
+after a Codex upgrade if it flags a change. The installer points directly
+at this checkout. Edits here take effect on the next hook invocation.
+Use `python3 -m codex_session_controls.cli --version` to check the version.
+Automatic handoff and archiving each have their own per-session switch.
+
+You can also install a release wheel into a dedicated virtual environment.
+Run `codex-session-controls install` from that environment instead of the
+checkout command. Keep the environment available for the hooks. Git-based
+`:cs update` requires a checkout. Upgrade a wheel with your package manager.
+
 Remove the handlers using the same Python interpreter and checkout:
 
 ```sh
@@ -177,7 +195,7 @@ does not extend history access. A client without hooks must run `sync` first.
 :cs history archive on           # 明确开启并归档已核验事件
 :cs history archive off          # 停止新增归档，保留已有副本
 :cs history archive sync         # 补归档当前已索引的事件
-:cs history archive rebuild      # 清空可重建部分并从当前索引重建
+:cs history archive rebuild      # 从索引重建，无法保全已有有效副本时回滚
 :cs history archive clean        # 删除索引中已不存在的归档事件
 ```
 
@@ -224,9 +242,12 @@ A as well, name it separately via B. The user in C can run these commands.
 
 - `grant` covers indexed events, including later additions. The default
   `lineage` grant names a predecessor. A `--via` grant requires a direct
-  lineage parent with access to that source. Cycles are rejected. Revoking
-  either link also removes dependent grants. Regranting a link leaves those
-  dependents revoked. Revoke an existing grant before changing its scope.
+  lineage parent with access to that source. Each grant and lookup verifies
+  every link and index identity back to the named source. A missing or
+  replaced intermediate index breaks access through that path. Cycles are
+  rejected. Revoking either link also removes dependent grants. Regranting
+  a link leaves those dependents revoked. Revoke an existing grant before
+  changing its scope.
 - For other sources, `grant A --scope project` checks the current project
   against the source's hook-recorded working directory on every request.
   Unknown project identity denies access. `grant A --scope global` allows
@@ -277,8 +298,9 @@ its own prompt without additional recall.
 
 - Session databases contain local plain-text conversation history. The first
   sync reads existing messages in the session. Subsequent calls read complete
-  new JSONL lines. Token thresholds use the latest reported usage and context
-  window. With missing usage information, reply and lifecycle events still work.
+  new JSONL lines. Handoff checks each reported token count against the
+  context window at that point. With missing usage information, reply and
+  lifecycle events still work.
 - Sync also indexes rollout locations for messages, progress, tool calls and
   results in the session database. The index stores identifiers, file offsets
   and checksums without copying tool input or output. Existing sessions start
@@ -291,17 +313,31 @@ its own prompt without additional recall.
   rollout is missing or changed. Archive records are checked before paging and
   search, and a damaged record is reported unavailable. `memory forget` removes
   its archive copy and leaves a tombstone so `history archive rebuild` cannot
-  restore it. Paused recording does not add archive records. Existing archives
-  remain available after `history archive off` until `clean` removes stale
-  records or the files are removed by the user.
+  restore it. Paused recording does not add archive records.
+- Archive responses report the session policy in `enabled` and the database
+  file's presence in `exists`. You can enable archiving before the first
+  indexed sync. Turning it off keeps existing copies available.
+  `history archive clean` requires a matching session index. It removes
+  records that have lost their index entries and any displaced copies kept
+  separately when a new index reuses event IDs.
+  A rebuild commits only if it can reproduce every verified copy that has
+  a current ID and no tombstone. Reused IDs require verified replacements.
+  If a required line is missing or changed, the command
+  preserves the archive and reports `rebuilt: false` and `copied: 0`.
+  Older archives may contain extra line breaks between assistant text parts.
+  Fallback reads mask possible split credentials before searching or paging
+  and may hide a whole message if a value is ambiguous. Rebuild with the
+  original logs available to restore the correct text boundaries.
 - Re-enabling recording skips the paused part of the rollout. If the file is
   unavailable at that point or gets replaced, the first sync of the new file
   imports only records timestamped after recording resumed.
 - Project and global scopes share explicitly saved notes only. Select the same
   scope in each session. Project identity uses the nearest Git working tree or
-  the working directory. Setting the same key supersedes the old note. Ordinary
-  conversation conflicts still require judgment. Forget removes the local entry
-  from retrieval and restoration. Codex retains its own transcript.
+  the working directory. Different keys can share the same text. Each
+  `memory set` creates a new revision for its key, even when restoring a
+  previous value. Ordinary conversation conflicts still require judgment.
+  Forget removes the local entry from retrieval and restoration.
+  Codex retains its own transcript.
 - Search uses SQLite FTS5 ranking, identifier tokens and Chinese bigrams.
   Python builds without FTS5 scan messages directly. The synthetic benchmark
   reports message retrieval across 1,000 turns and 20 local checkpoints, then
@@ -328,7 +364,27 @@ its own prompt without additional recall.
   an old reply that may contain keywords whose source was trimmed.
 - Automatic handoff is off for new sessions until enabled with `:cs handoff on`.
   Tune token/turn thresholds, reserves and attempts with `:cs handoff config`.
+  Each reserve must be smaller than its threshold. The command checks
+  the proposed values together with unchanged settings before saving.
   Replaced handoffs are archived under `handoffs/history/<session-id>/`.
+- With automatic handoff enabled, `PostToolUse` checks incremental usage during
+  long turns. The first token crossing is remembered even when a later sample
+  drops below the cutoff in the same batch or after compaction. The next
+  eligible `Stop` requests a handoff using the latest work. Tool calls do
+  not count as completed turns. `handoff status` shows the pending token
+  value, latest hook and draft path. Turning handoff off or resetting clears
+  the pending crossing. When a unique rollout is available, enabling handoff
+  uses its latest usage and skips older peaks. Pausing local recording with
+  `:cs off` leaves handoff monitoring active if it was enabled.
+- When there is work to recover, the first tool check over the cutoff saves
+  a masked Markdown draft under `handoffs/drafts/<session-id>.md`. With
+  automatic handoff enabled, `PreCompact`, `Interrupt` and `SessionEnd` also
+  save a draft below the cutoff. A compact restart can recover a missed
+  checkpoint. These events never block the task, consume a model attempt or
+  replace a validated handoff. A draft records local evidence and may omit
+  unfinished work. Review it before sharing. A forced process kill may skip
+  shutdown hooks. The latest draft remains on disk until the next draft
+  replaces it, including across a reset.
 - Handoff defaults to a 250,000-token threshold and a 90-turn threshold. It
   reserves 12,000 tokens and one turn for the final response. Existing saved
   settings stay in effect. Use `:cs handoff config turn 90` to update only the
@@ -345,6 +401,13 @@ its own prompt without additional recall.
   reply even when the database loses its evidence. If the file is missing,
   outdated, damaged or conflicts with intact frozen data, recovery uses the
   frozen database copy, then the current period's local history.
+- `attempts` caps the total requests for one handoff, including the first
+  (default 1). With `attempts 3`, a missing or invalid reply can trigger up
+  to two more requests using the same frozen evidence. A valid reply ends
+  the cycle. Retries require the same turn that requested the handoff. A
+  competing active Stop hook cannot start a new request.
+  Damaged or stale evidence, prompt overflow and save failures go directly
+  to manual recovery.
 - If automatic handoff cannot finish, the hook explains why and suggests
   `:cs handoff show`. `:cs handoff status` shows the failure code and a safe
   description, not raw replies or filesystem exceptions. Starting a new
