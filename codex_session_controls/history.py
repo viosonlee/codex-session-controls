@@ -33,6 +33,12 @@ def _identifier(value: object) -> str | None:
     return None
 
 
+def source_uid_column(db: sqlite3.Connection) -> str:
+    """Use the same identity as existing grants on pre-UID history indexes."""
+    columns = {r[1] for r in db.execute('PRAGMA table_info(history_sources)')}
+    return 's.source_uid' if 'source_uid' in columns else "'legacy'"
+
+
 def _schema(db: sqlite3.Connection) -> None:
     # executescript would commit the journal's transaction before advancing its cursor.
     db.execute("""CREATE TABLE IF NOT EXISTS history_sources (

@@ -11,12 +11,13 @@ import shlex
 import sqlite3
 import stat
 
+from .history import source_uid_column
 from .history_access import DENIED, access, readonly
 from .archive import ArchiveReader
 from .memory import excerpt, terms
 from .redaction import redact
 from .state import session_path
-from .transcript import _message
+from .transcript import event_text
 
 _USAGE = 'history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions'
 _EXIT = re.compile(r'(?im)^\s*(?:process exited with code|exit code:?)\s*(-?\d+)\b')
@@ -66,28 +67,6 @@ def _options(args: list[str]) -> tuple[str, list[str], int, int, str | None]:
         selected = owner or selected
         rest = [value for _, _, value in refs]
     return action, rest, cursor, limit, selected
-
-
-def _text(payload: dict, field: str) -> str:
-    if field in ('message', 'content'):
-        message = _message(payload)
-        if not message:
-            raise ValueError('unsupported message')
-        if field == 'content' and payload.get('role') == 'assistant':
-            # The legacy journal inserts display separators. Rollout recall
-            # preserves only the characters present in each source part.
-            return ''.join(part['text'] for part in payload['content'] if isinstance(part, dict)
-                           and part.get('type') in ('input_text', 'output_text', 'text')
-                           and isinstance(part.get('text'), str))
-        return message[1]
-    value = payload[field]
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return ''.join(part['text'] for part in value if isinstance(part, dict)
-                       and part.get('type') in ('text', 'output_text', 'input_text')
-                       and isinstance(part.get('text'), str))
-    return json.dumps(value, ensure_ascii=False)
 
 
 class Sources:
@@ -143,7 +122,7 @@ class Sources:
             raw = stream.read(end - start)
             if not raw.endswith(b'\n') or sha256(raw).hexdigest() != row['line_sha256']:
                 raise ValueError('history source changed')
-            body = _text(json.loads(raw)['payload'], row['field'])
+            body = event_text(json.loads(raw)['payload'], row['field'])
         except (OSError, KeyError, TypeError, ValueError, RecursionError):
             return self._fallback(row, item)
         if item['kind'] == 'tool_result' and _INHERITED.search(body):
@@ -392,7 +371,8 @@ def _query(db, sources, action, args, cursor, limit, *, current_turn=None, index
                         FROM history_sources WHERE session_id=? ORDER BY generation''', (sources.session,))]
         for left, right in db.execute('SELECT * FROM history_tool_pairs'):
             pairs[left], pairs[right] = right, left
-        sql = """SELECT e.*, s.file, s.path, s.start_offset, s.end_offset AS boundary
+        sql = f"""SELECT e.*, s.file, s.path, s.start_offset, s.end_offset AS boundary,
+                        {source_uid_column(db)} AS source_uid
                  FROM history_events e JOIN history_sources s ON s.generation=e.generation
                  WHERE s.session_id=?"""
         params = [sources.session]

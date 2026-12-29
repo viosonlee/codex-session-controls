@@ -74,6 +74,34 @@ class HandoffRedactionTests(unittest.TestCase):
             memory.add('user', 'a' * 349 + ' ghp_' + 'x' * 20, 't')
         self.assertNotIn('ghp_', self.command('handoff show'))
 
+    def test_legacy_split_field_and_keywords_are_not_replayed_by_pending_request(self):
+        self.command('handoff now')
+        self.stop('safe progress')
+        with journal('sid', self.root) as memory:
+            frozen = memory.meta['handoff_material']
+            frozen['redaction_version'] = 1
+            frozen['recent_messages'][0]['text'] = 'work pass\nword=oldcanary'
+            frozen['recall']['keywords'] = ['oldcanary']
+        reply = handle(dict(hook_event_name='UserPromptSubmit', session_id='sid',
+                            turn_id='next', prompt='continue'), self.root)
+        for text in (reply['hookSpecificOutput']['additionalContext'], self.command('handoff show')):
+            self.assertNotIn('oldcanary', text)
+            self.assertIn('[REDACTED]', text)
+
+    def test_legacy_split_field_after_a_real_newline_is_masked_on_restore_and_handoff(self):
+        with journal('sid', self.root) as memory:
+            for i, text in enumerate(('status\npass\nword=keycanary', 'status\npassword=first\nvaluecanary',
+                                      'status\nsk-abcdef\ncredentialcanary', 'normal\nline',
+                                      'work pass\nword=one ok\nstatus\npass\nword=othercanary')):
+                memory.add('assistant', text, f't{i}')
+            memory.meta.pop('legacy_message_boundary')
+            memory.snapshot('manual', 5)
+        with journal('sid', self.root) as memory:
+            restored = [r['text'] for r in memory.restore()]
+        self.assertIn('normal\nline', restored)
+        self.assertNotIn('canary', str(restored))
+        self.assertNotIn('canary', self.command('handoff show'))
+
     def test_legacy_trimmed_keywords_are_rebuilt_only_from_surviving_evidence(self):
         self.command('handoff now')
         self.stop('safe progress')

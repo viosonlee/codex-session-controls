@@ -9,7 +9,7 @@ import re
 
 from . import history_query
 from .archive import archive_sync
-from .memory import Memory, journal, open_memory, record, shared_path
+from .memory import Memory, journal, open_memory, shared_path
 from .state import SessionState, load_state, locked_file, save_state, session_path, utc_now
 from .transcript import sync, sync_usage
 from .handoff import (clear_handoff_error, handoff_error_message, render_deterministic_handoff,
@@ -175,14 +175,14 @@ def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Pa
         if path.is_file():
             with open_memory(path) as shared:
                 for row in shared.search(query, limit, automatic=True):
-                    results.append(dict(record(row, query), scope=state.scope))
+                    results.append(dict(shared.record(row, query), scope=state.scope))
     for row in memory.search(query, limit, automatic=True):
         # Never reintroduce an excluded, changed or duplicate event via its journal row.
         if row['id'] in indexed_messages or (row['role'] == 'user' and turn and row['turn_id'] == turn):
             continue
-        results.append(record(row, query))
+        results.append(memory.record(row, query))
     if not results and continuation:
-        results = [record(row) for row in memory.recent(limit) if row['body'] != query]
+        results = [memory.record(row) for row in memory.recent(limit) if row['body'] != query]
     return results[:limit]
 
 
@@ -320,7 +320,8 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
             memory.add('user', query, turn)
         # Leave the handoff prompt its own budget. Don't mark excerpts as delivered.
         if pending_handoff:
-            notice = render_handoff_prompt(memory.meta['handoff_material']) or (
+            material = memory.frozen_handoff_material(sid)
+            notice = (render_handoff_prompt(material) if material else None) or (
                 '当前会话已请求交接。请停止业务工作，只输出完整 SESSION_HANDOFF。'
                 '严格按首次交接提示中的全部章节顺序填写，并保留唯一首尾标记。')
             context = notice

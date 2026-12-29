@@ -6,7 +6,7 @@ from typing import Any
 
 
 # Bump when a change can invalidate already-derived keywords or saved replies.
-REDACTION_VERSION = 1
+REDACTION_VERSION = 2
 
 _SECRET_PATTERNS = (
     re.compile(r"\b(?:sk|rk|pk|ghp|github_pat|xox[baprs]|AIza)[-_][A-Za-z0-9._-]{12,}\b", re.I),
@@ -31,12 +31,41 @@ def redact(value: str) -> str:
     return value
 
 
-def redact_fields(value: Any) -> Any:
+def redact_legacy_assistant(value: str) -> str:
+    """Old journals inserted newlines between parts, even inside a field or value."""
+    safe = redact(value)
+    if '\n' not in value:
+        return safe
+    joined = value.replace('\n', '')
+    # Real newlines can precede a split field. Joining every line would
+    # erase the leading word boundary. Probe only a bounded prefix per line
+    # to avoid rescanning an entire multiline response for each break.
+    probe_size = 256
+    start = 0
+    for line in value.split('\n'):
+        if start and line and len(line) < probe_size:
+            prefix = joined[start:start + probe_size]
+            for pattern in _SECRET_PATTERNS:
+                match = pattern.match(prefix)
+                if match and match.end() > len(line):
+                    return '[REDACTED]'
+        start += len(line)
+    if safe != value and '[REDACTED]\n' in safe:
+        return '[REDACTED]'
+    masked = redact(joined)
+    if masked != joined and masked != safe.replace('\n', ''):
+        return masked if safe == value else '[REDACTED]'
+    return safe
+
+
+def redact_fields(value: Any, *, legacy: bool = False) -> Any:
     """Mask strings before JSON encoding, without modifying the source object."""
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, list):
-        return [redact_fields(item) for item in value]
+        return [redact_fields(item, legacy=legacy) for item in value]
     if isinstance(value, dict):
-        return {key: redact_fields(item) for key, item in value.items()}
+        if legacy and value.get('role') == 'assistant' and isinstance(value.get('text'), str):
+            value = dict(value, text=redact_legacy_assistant(value['text']))
+        return {key: redact_fields(item, legacy=legacy) for key, item in value.items()}
     return value

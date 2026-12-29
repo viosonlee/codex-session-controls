@@ -167,6 +167,47 @@ class HistoryTests(unittest.TestCase):
         self.command('memory forget 1')
         self.assertEqual([row['kind'] for row in self.events()], ['commentary', 'commentary'])
 
+    def test_multipart_assistant_is_masked_before_handoff_and_matches_hook_and_mirror(self):
+        parts = ['alpha', 'beta pass', 'word=fixturecanary', '\n结束']
+        self.append(line('response_item', type='message', role='assistant', phase='final_answer',
+                         content=[dict(type='output_text', text=part) for part in parts]),
+                    line(type='agent_message', message=''.join(parts)))
+        self.sync()
+        preview = self.command('handoff show')
+        self.assertNotIn('fixturecanary', preview)
+        self.assertIn('alphabeta [REDACTED]', preview)
+        self.assertEqual(len(self.events()), 1)
+        self.command('handoff now')
+        prompt = self.hook('Stop', turn_id='t1', last_assistant_message=''.join(parts))['reason']
+        with journal('one', self.root) as memory:
+            self.assertEqual([r['body'] for r in memory.recent()], [''.join(parts)])
+            self.assertEqual(memory.restore()[0]['text'], 'alphabeta [REDACTED]\n结束')
+            self.assertNotIn('fixturecanary', str(memory.meta['handoff_material']))
+        final = self.command('handoff show')
+        self.assertEqual(self.hook('Stop', turn_id='t1', stop_hook_active=True,
+                                   last_assistant_message=final), {})
+        saved = (self.root / 'handoffs' / 'one.md').read_text()
+        for value in (prompt, final, saved):
+            self.assertNotIn('fixturecanary', value)
+            self.assertIn('[REDACTED]', value)
+
+    def test_legacy_multipart_replay_preserves_ids_and_forget_markers(self):
+        parts = ['progress pass', 'word=fixturecanary']
+        with journal('one', self.root) as memory:
+            memory.add('assistant', '\n'.join(parts), 't1')
+            forgotten = memory.add('assistant', 'do not\nrestore', 't2')
+            memory.forget(forgotten)
+            memory.meta.pop('legacy_message_boundary', None)  # simulate a pre-upgrade journal
+        for turn, fragments in (('t1', parts), ('t2', ['do not', 'restore'])):
+            self.append(line('response_item', type='message', role='assistant', phase='final_answer',
+                             turn_id=turn, content=[dict(type='output_text', text=x) for x in fragments]),
+                        line(type='agent_message', message=''.join(fragments), turn_id=turn))
+        self.sync()
+        self.hook('Stop', turn_id='t2', last_assistant_message='do notrestore')
+        self.assertEqual([row['message_id'] for row in self.events()], [1])
+        self.assertNotIn('fixturecanary', self.command('handoff show'))
+        self.assertIn('messages: 1', self.command('recall stats'))
+
     def test_bad_fields_do_not_block_later_records_or_create_false_pairs(self):
         timestamp = b'2026-01-01T01:02:03+00:00'
         valid = call('good', event_id='evt').replace(b'2026-01-01T01:02:03Z', timestamp)

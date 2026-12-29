@@ -59,7 +59,7 @@ def _media_wrapper(content: list, index: int, text: str, kinds: list | None) -> 
             and text in ('</image>', '</audio>'))
 
 
-def _content_text(payload: dict, content: list) -> str:
+def _content_text(payload: dict, content: list, separator: str = '') -> str:
     metadata = payload.get('internal_chat_message_metadata_passthrough') or {}
     kinds = metadata.get('content_item_kinds') if isinstance(metadata, dict) else None
     parts = []
@@ -69,11 +69,10 @@ def _content_text(payload: dict, content: list) -> str:
         text = part.get('text')
         if not isinstance(text, str):
             continue
-        if payload['role'] == 'user' and _media_wrapper(content, index, text, kinds):
+        if payload.get('role') == 'user' and _media_wrapper(content, index, text, kinds):
             continue
         parts.append(text)
-    # UserPromptSubmit concatenates the original text parts without a separator.
-    return ''.join(parts) if payload['role'] == 'user' else '\n'.join(parts)
+    return separator.join(parts)
 
 
 def _message(payload: dict) -> tuple[str, str] | None:
@@ -100,6 +99,21 @@ def _message(payload: dict) -> tuple[str, str] | None:
                            or re.match(r'^\s*[:/!]cs(?:\s|$)', body, re.I)):
         return None
     return role, body
+
+
+def event_text(payload: dict, field: str) -> str:
+    """Decode the original text parts identically before recall or archive redaction."""
+    if field in ('message', 'content'):
+        message = _message(payload)
+        if not message:
+            raise ValueError('unsupported message')
+        return message[1]
+    value = payload[field]
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return _content_text(payload, value)
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _guard(stream: BinaryIO, offset: int) -> str:
@@ -296,8 +310,13 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
 
         def save_message(record: Record, role: str, body: str, turn: str) -> None:
             timestamp = record.entry.get('timestamp')
+            payload = record.entry['payload']
+            legacy_body = None
+            if (role == 'assistant' and payload['type'] == 'message'
+                    and len(payload['content']) > 1 and memory.meta['legacy_message_boundary']):
+                legacy_body = _content_text(payload, payload['content'], '\n')
             key = memory.add(role, body, turn, timestamp if isinstance(timestamp, str) else '',
-                             return_existing=history is not None)
+                             return_existing=history is not None, legacy_body=legacy_body)
             if history and key is not None:
                 history.message(record, turn, role, body, key)
 

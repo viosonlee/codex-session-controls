@@ -233,36 +233,22 @@ def _archive_command(session_id: str, tokens: list[str], root: Path, *,
         raise CommandError('usage: history archive status|verify|on|off|sync|rebuild|clean')
     with locked_file(session_path(session_id, root)), journal(session_id, root) as memory:
         state = load_state(session_id, root)
-        if action == 'on':
-            memory.meta['archive_enabled'] = True
-            copied = archive_sync(memory, root, session_id)
-            state.archive.enabled = True
-            save_state(state, root)
-            result = status(root, session_id)
-            result.update(action='on', copied=copied)
-            return json.dumps(result, ensure_ascii=False)
-        if action == 'off':
-            state.archive.enabled = False
-            save_state(state, root)
-            memory.meta['archive_enabled'] = False
-            result = status(root, session_id)
-            result.update(action='off')
-            return json.dumps(result, ensure_ascii=False)
-        enabled = bool(state.archive.enabled)
-        memory.meta['archive_enabled'] = enabled
-        if action in {'sync', 'rebuild'}:
-            if not enabled:
+        if action in {'on', 'off'}:
+            state.archive.enabled = action == 'on'
+        memory.meta['archive_enabled'] = state.archive.enabled
+        result = {'action': action}
+        if action in {'on', 'sync', 'rebuild'}:
+            if not state.archive.enabled:
                 raise CommandError('history archive is disabled; use history archive on first')
             copied = archive_sync(memory, root, session_id, rebuild=action == 'rebuild')
-            result = status(root, session_id)
-            result.update(action=action, copied=copied)
-            return json.dumps(result, ensure_ascii=False)
-        if action == 'clean':
-            result = clean(memory, root, session_id)
-            result.update(action='clean', **status(root, session_id))
-            return json.dumps(result, ensure_ascii=False)
-        result = status(root, session_id)
-        result.update(enabled=enabled, action=action)
+            result['copied'] = copied or 0
+            if action == 'rebuild':
+                result['rebuilt'] = copied is not None
+        elif action == 'clean':
+            result.update(clean(memory, root, session_id))
+        if action in {'on', 'off'}:
+            save_state(state, root)
+        result.update(status(root, session_id, enabled=state.archive.enabled))
         return json.dumps(result, ensure_ascii=False)
 
 

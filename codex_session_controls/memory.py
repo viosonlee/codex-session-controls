@@ -12,7 +12,8 @@ from typing import Iterator, NamedTuple
 
 from .handoff import marked, matches_handoff_request
 from .history import handoff_references
-from .redaction import REDACTION_VERSION, has_current_redaction, redact, redact_fields
+from .redaction import (REDACTION_VERSION, has_current_redaction, redact, redact_fields,
+                        redact_legacy_assistant)
 from .state import Compression, session_path, utc_now
 
 
@@ -117,6 +118,13 @@ class Memory:
         db.execute("CREATE TABLE IF NOT EXISTS completed_turns (turn_id TEXT PRIMARY KEY)")
         row = db.execute("SELECT data FROM metadata WHERE id=1").fetchone()
         self.meta = json.loads(row[0]) if row else {}
+        # Only pre-upgrade messages can have synthetic assistant line breaks.
+        if 'legacy_message_boundary' not in self.meta:
+            self.meta['legacy_message_boundary'] = db.execute(
+                'SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
+        if self.meta['legacy_message_boundary']:
+            db.execute('''CREATE TABLE IF NOT EXISTS assistant_aliases (
+                source TEXT PRIMARY KEY, original TEXT NOT NULL REFERENCES messages(source))''')
         # Keep handoff metadata explicit so status, recovery and old databases
         # all share the same state shape.
         self.meta.setdefault('handoff_state', 'idle')
@@ -176,12 +184,25 @@ class Memory:
         self.db.execute("INSERT INTO search_index(rowid,tokens) VALUES (?,?)", (key, " ".join(tokens)))
 
     def add(self, role: str, body: str, turn: str = "", created: str = "", label: str = "",
-            *, return_existing: bool = False) -> int | None:
+            *, return_existing: bool = False, legacy_body: str | None = None) -> int | None:
         if not body.strip() or (turn and turn == self.meta.get('paused_turn')):
             return None
         # A note is an explicit revision. Only replayable messages need a
         # unique source marker, including after they have been forgotten.
         source = None if role == 'note' else _source(turn or 'missing-turn-id', role, body)
+        if role == 'assistant' and self.meta['legacy_message_boundary']:
+            # A later agent_message or Stop carries only the joined text.
+            # Bind it to the same legacy row, even if that row was forgotten.
+            if legacy_body is not None and legacy_body != body:
+                legacy = _source(turn or 'missing-turn-id', role, legacy_body)
+                self.db.execute('''INSERT OR IGNORE INTO assistant_aliases
+                    SELECT ?, source FROM messages WHERE source=? AND id<=?
+                    AND NOT EXISTS (SELECT 1 FROM messages WHERE source=?)''',
+                    (source, legacy, self.meta['legacy_message_boundary'], source))
+            alias = self.db.execute('SELECT original FROM assistant_aliases WHERE source=?',
+                                    (source,)).fetchone()
+            if alias:
+                source = alias[0]
         cursor = self.db.execute(
             "INSERT OR IGNORE INTO messages(source,role,body,created,label,turn_id) VALUES (?,?,?,?,?,?)",
             (source, role, body, created or utc_now(), label, turn or None),
@@ -437,10 +458,7 @@ class Memory:
         if snapshot is None and baseline is None:
             snapshot = self.db.execute("SELECT * FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
 
-        def evidence(row: sqlite3.Row, label: str = '') -> dict:
-            # Mask before excerpting: a cutoff can split a recognizable credential.
-            return record(row, label=label)
-
+        evidence = self.record
         if baseline is not None:
             refs, rows = self._handoff_window(baseline, snapshot['boundary'] if snapshot else 2**63-1)
             recent = [evidence(row) for row in rows]
@@ -473,7 +491,7 @@ class Memory:
         if baseline is None and root is not None and scope != "session":
             try:
                 with open_memory(shared_path(scope, root, cwd or Path(self.meta.get("cwd") or Path.cwd()))) as shared:
-                    shared_notes = [evidence(row) for row in reversed(shared.recent(8))]
+                    shared_notes = [shared.record(row) for row in reversed(shared.recent(8))]
             except (OSError, sqlite3.Error):
                 shared_notes = []
         stats = self.handoff_turn_stats()
@@ -522,7 +540,7 @@ class Memory:
         material = self.meta.get('handoff_material')
         if not matches_handoff_request(material, session_id, self.meta):
             return None
-        return _prepare_handoff(material)
+        return _prepare_handoff(material, legacy=not has_current_redaction(material))
 
     def restore(self, key: int | None = None) -> list[dict]:
         if key is None:
@@ -536,22 +554,23 @@ class Memory:
         for label, mid in json.loads(row['highlights']).items():
             item = self.db.execute("SELECT * FROM messages WHERE id=? AND replaced_by IS NULL AND body IS NOT NULL", (mid,)).fetchone()
             if item and mid not in seen:
-                result.append(record(item, label=label))
+                result.append(self.record(item, label=label))
                 seen.add(mid)
         for item in self.recent(min(row['keep_count'] * 2, 50), row['boundary']):
             if item['id'] not in seen:
-                result.append(record(item))
+                result.append(self.record(item))
         return result
 
+    def record(self, row: sqlite3.Row, query: str = "", label: str = "") -> dict:
+        """Mask before cutting model-facing excerpts, including notes and restores."""
+        legacy = row['role'] == 'assistant' and row['id'] <= self.meta['legacy_message_boundary']
+        safe = redact_legacy_assistant(row['body']) if legacy else redact(row['body'])
+        return {"id": row['id'], "role": row['role'], "time": row['created'],
+                "label": redact(label or row['label'] or ''), "text": excerpt(safe, query)}
 
-def record(row: sqlite3.Row, query: str = "", label: str = "") -> dict:
-    """Mask before cutting model-facing excerpts, including notes and restores."""
-    return {"id": row['id'], "role": row['role'], "time": row['created'], "label": redact(label or row['label'] or ''),
-            "text": excerpt(redact(row['body']), query)}
 
-
-def _prepare_handoff(material: dict) -> dict:
-    clean = redact_fields(material)
+def _prepare_handoff(material: dict, *, legacy: bool = False) -> dict:
+    clean = redact_fields(material, legacy=legacy)
     recall = clean.get('recall')
     # Once tokenized, a value has lost its key and cannot be masked reliably.
     # Only this version's keywords are trustworthy after trimming removed their source.

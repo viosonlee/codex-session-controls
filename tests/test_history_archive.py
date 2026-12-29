@@ -60,6 +60,32 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual([row[0] for row in rows], ['你好 [REDACTED]', '结果🧪'])
         self.assertNotIn(b'archive-secret', self.archive_db().read_bytes())
 
+    def test_archive_policy_is_independent_of_file_presence_for_all_actions(self):
+        self.add(type='agent_message', message='kept')
+        self.sync()
+        for action in ('on', 'sync', 'rebuild', 'off', 'status', 'verify', 'clean'):
+            with self.subTest(action=action):
+                status = json.loads(self.command('history archive ' + action))
+                self.assertEqual(status['enabled'], action in ('on', 'sync', 'rebuild'))
+                self.assertTrue(status['exists'])
+                self.assertEqual(status['events'], 1)
+        self.log.unlink()
+        self.assertEqual(json.loads(self.command('history show 1'))['source'], 'archive')
+        self.command('history archive on')
+        self.archive_db().unlink()
+        status = json.loads(self.command('history archive verify'))
+        self.assertTrue(status['enabled'])
+        self.assertFalse(status['exists'])
+
+    def test_archive_can_be_enabled_before_first_sync(self):
+        result = json.loads(self.command('history archive on'))
+        self.assertTrue(result['enabled'])
+        self.assertEqual(result['copied'], 0)
+        self.assertFalse(result['exists'])
+        self.add(type='agent_message', message='first event')
+        self.sync()
+        self.assertEqual(json.loads(self.command('history archive status'))['events'], 1)
+
     def test_verified_rollout_takes_precedence_without_reading_the_archive(self):
         self.add(type='agent_message', message='优先使用原日志')
         self.sync()
@@ -73,6 +99,53 @@ class ArchiveTests(unittest.TestCase):
         item = json.loads(self.command('history show 1'))
         self.assertEqual(item['source'], 'archive')
         self.assertEqual(item['text'], '优先使用原日志')
+
+    def test_multipart_assistant_text_and_redaction_match_across_sources_and_pages(self):
+        self.add('response_item', type='message', role='assistant', phase='final_answer',
+                 content=[dict(type='output_text', text=part)
+                          for part in ('alpha', 'beta🧪 pass', 'word=fixture-value', '\n结束')])
+        self.sync()
+        self.command('history archive on')
+        for source in ('rollout', 'archive'):
+            if source == 'archive':
+                self.log.unlink()
+            cursor, parts = 0, []
+            while cursor is not None:
+                page = json.loads(self.command(f'history show 1 --limit 4 --cursor {cursor}'))
+                self.assertEqual(page['source'], source)
+                self.assertTrue(page['redacted'])
+                parts.append(page['text'])
+                cursor = page['next_cursor']
+            self.assertEqual(''.join(parts), 'alphabeta🧪 [REDACTED]\n结束')
+        self.assertNotIn(b'fixture-value', self.archive_db().read_bytes())
+
+    def test_legacy_multipart_fallback_masks_split_keys_and_values_before_search_and_paging(self):
+        for phase, parts in [('final_answer', ['work pass', 'word=fixturecanary']),
+                             ('commentary', ['work password=first', 'secondcanary'])]:
+            self.add('response_item', type='message', role='assistant', phase=phase,
+                     content=[dict(type='output_text', text=part) for part in parts])
+        self.sync()
+        # Reproduce the old archive writer, including its valid record hashes.
+        def old_text(payload, field):
+            return '\n'.join(part['text'] for part in payload[field])
+
+        with patch('codex_session_controls.archive.event_text', old_text), \
+                patch('codex_session_controls.archive.REDACTION_VERSION', 1):
+            self.command('history archive on')
+        original = self.log.rename(self.root / 'saved.jsonl')
+        self.assertFalse(json.loads(self.command('history archive rebuild'))['rebuilt'])
+        for key in (1, 2):
+            with self.subTest(key=key):
+                page = json.loads(self.command(f'history show {key} --cursor 1'))
+                self.assertEqual(page['source'], 'archive')
+                self.assertTrue(page['redacted'])
+                self.assertNotIn('canary', page['text'])
+        self.assertEqual(json.loads(self.command('history search fixturecanary'))['items'], [])
+        original.rename(self.log)
+        self.assertTrue(json.loads(self.command('history archive rebuild'))['rebuilt'])
+        self.log.unlink()
+        self.assertEqual(json.loads(self.command('history show 1'))['text'], 'work [REDACTED]')
+        self.assertEqual(json.loads(self.command('history show 2'))['text'], 'work [REDACTED]')
 
     def test_fallback_reuses_one_readonly_connection_only_within_a_query(self):
         for i in range(5):
@@ -104,6 +177,103 @@ class ArchiveTests(unittest.TestCase):
         item = json.loads(self.command('history show 1'))
         self.assertEqual(item['source'], 'missing')
         self.assertEqual(item['text'], '')
+
+    def recreate_index(self):
+        (self.root / 'sessions' / 'one.sqlite3').rename(self.root / 'old.sqlite3')
+        self.log.write_bytes(self.log.read_bytes().replace(b'old result', b'new result'))
+        self.sync()
+
+    def test_reused_id_sync_preserves_old_copy_separately_and_clean_removes_it(self):
+        self.add(type='agent_message', message='old result password=synthetic')
+        self.sync()
+        self.command('history archive on')
+        self.command('history archive off')
+        self.recreate_index()
+        result = json.loads(self.command('history archive on'))
+        self.assertEqual(result['copied'], 1)
+        self.assertEqual(result['retained'], 1)
+        self.assertEqual(json.loads(self.command('history archive sync'))['copied'], 0)
+        self.assertTrue(json.loads(self.command('history archive rebuild'))['rebuilt'])
+        with closing(sqlite3.connect(self.archive_db())) as db:
+            record, = db.execute('SELECT event FROM archive_retained').fetchone()
+            self.assertEqual(json.loads(record)['text'], 'old result [REDACTED]')
+        self.log.unlink()
+        item = json.loads(self.command('history show 1'))
+        self.assertEqual((item['source'], item['text']), ('archive', 'new result [REDACTED]'))
+        self.assertEqual(json.loads(self.command('history search old'))['items'], [])
+        cleaned = json.loads(self.command('history archive clean'))
+        self.assertEqual((cleaned['removed'], cleaned['retained'], cleaned['remaining']), (1, 0, 1))
+        self.assertEqual(json.loads(self.command('history show 1'))['text'], item['text'])
+
+    def test_direct_rebuild_handles_reused_id_and_forget_purges_both_copies(self):
+        self.add(type='agent_message', message='old result')
+        self.sync()
+        self.command('history archive on')
+        with patch('codex_session_controls.archive.archive_sync', return_value=0):
+            self.recreate_index()
+        result = json.loads(self.command('history archive rebuild'))
+        self.assertTrue(result['rebuilt'])
+        self.assertEqual((result['events'], result['retained']), (1, 1))
+        self.command('memory forget 1')
+        result = json.loads(self.command('history archive rebuild'))
+        self.assertEqual((result['events'], result['retained'], result['tombstones']), (0, 0, 1))
+
+    def test_reused_id_rebuild_rolls_back_if_replacement_cannot_be_verified(self):
+        self.add(type='agent_message', message='old result')
+        self.sync()
+        self.command('history archive on')
+        with patch('codex_session_controls.archive.archive_sync', return_value=0):
+            self.recreate_index()
+        moved = self.log.rename(self.log.with_suffix('.moved'))
+        result = json.loads(self.command('history archive rebuild'))
+        self.assertEqual((result['rebuilt'], result['events'], result['retained']), (False, 1, 0))
+        self.assertEqual(json.loads(self.command('history show 1'))['source'], 'missing')
+        moved.rename(self.log)
+        result = json.loads(self.command('history archive rebuild'))
+        self.assertEqual((result['rebuilt'], result['events'], result['retained']), (True, 1, 1))
+
+    def test_clean_refuses_to_infer_stale_copies_when_index_is_missing(self):
+        self.add(type='agent_message', message='old result')
+        self.sync()
+        self.command('history archive on')
+        (self.root / 'sessions' / 'one.sqlite3').rename(self.root / 'old.sqlite3')
+        with self.assertRaisesRegex(ValueError, 'index'):
+            self.command('history archive clean')
+        self.assertEqual(json.loads(self.command('history archive status'))['events'], 1)
+
+    def test_clean_rejects_index_without_matching_session_source(self):
+        self.add(type='agent_message', message='old result')
+        self.sync()
+        self.command('history archive on')
+        with journal('one', self.root) as memory:
+            memory.db.execute("UPDATE history_sources SET session_id='other'")
+        with self.assertRaisesRegex(ValueError, 'index'):
+            self.command('history archive clean')
+        self.assertEqual(json.loads(self.command('history archive status'))['events'], 1)
+
+    def test_partial_replacement_rolls_back_displacement_of_all_reused_ids(self):
+        self.add(type='agent_message', message='old result')
+        self.add(type='agent_message', message='second')
+        self.sync()
+        self.command('history archive on')
+        with patch('codex_session_controls.archive.archive_sync', return_value=0):
+            self.recreate_index()
+        self.log.write_bytes(self.log.read_bytes().replace(b'second', b'broken'))
+        result = json.loads(self.command('history archive rebuild'))
+        self.assertEqual((result['rebuilt'], result['copied'], result['retained']), (False, 0, 0))
+        with closing(sqlite3.connect(self.archive_db())) as db:
+            texts = db.execute('SELECT text FROM archive_events ORDER BY id').fetchall()
+        self.assertEqual(texts, [('old result',), ('second',)])
+
+    def test_clean_compares_full_location_even_before_archive_resumes(self):
+        self.add(type='agent_message', message='old result')
+        self.sync()
+        self.command('history archive on')
+        self.command('history archive off')
+        self.recreate_index()
+        result = json.loads(self.command('history archive clean'))
+        self.assertEqual((result['removed'], result['remaining']), (1, 0))
+        self.assertEqual(json.loads(self.command('history archive on'))['copied'], 1)
 
     def test_missing_rollout_reads_verified_archive_with_unicode_pages_and_search(self):
         body = '开头🧪\n' + '数据库\t行 ' * 900
@@ -183,9 +353,53 @@ class ArchiveTests(unittest.TestCase):
         self.command('memory forget 1')
         self.assertEqual(json.loads(self.command('history show 1'))['source'], 'unavailable')
         result = json.loads(self.command('history archive rebuild'))
+        self.assertTrue(result['rebuilt'])
         self.assertEqual(result['events'], 0)
         self.assertEqual(result['tombstones'], 1)
         self.assertEqual(json.loads(self.command('history show 1'))['source'], 'unavailable')
+
+    def test_rebuild_preserves_the_only_verified_copy_without_rollout(self):
+        self.add(type='agent_message', message='archived only')
+        self.sync()
+        self.command('history archive on')
+        self.log.unlink()
+        result = json.loads(self.command('history archive rebuild'))
+        self.assertFalse(result['rebuilt'])
+        self.assertEqual(result['events'], 1)
+        self.assertTrue(result['valid'])
+        item = json.loads(self.command('history show 1'))
+        self.assertEqual((item['source'], item['text']), ('archive', 'archived only'))
+
+    def test_rebuild_preserves_all_verified_copies_when_one_line_changed(self):
+        self.add(type='user_message', message='forgotten')
+        self.add(type='agent_message', message='unchanged')
+        self.add(type='agent_message', message='original')
+        self.sync()
+        self.command('history archive on')
+        self.command('memory forget 1')
+        self.log.write_bytes(self.log.read_bytes().replace(b'original', b'modified'))
+        result = json.loads(self.command('history archive rebuild'))
+        self.assertEqual((result['rebuilt'], result['copied']), (False, 0))
+        self.assertEqual((result['events'], result['tombstones']), (2, 1))
+        self.assertTrue(result['valid'])
+        self.log.unlink()
+        self.assertEqual(json.loads(self.command('history show 1'))['source'], 'unavailable')
+        for key, expected in ((2, 'unchanged'), (3, 'original')):
+            item = json.loads(self.command(f'history show {key}'))
+            self.assertEqual((item['source'], item['text']), ('archive', expected))
+
+    def test_rebuild_can_repair_invalid_archive_metadata_from_verified_rollout(self):
+        self.add(type='agent_message', message='recoverable')
+        self.sync()
+        self.command('history archive on')
+        with closing(sqlite3.connect(self.archive_db())) as db, db:
+            db.execute("UPDATE archive_events SET line_sha256='damaged'")
+        self.assertFalse(json.loads(self.command('history archive verify'))['valid'])
+        result = json.loads(self.command('history archive rebuild'))
+        self.assertTrue(result['rebuilt'])
+        self.assertTrue(result['valid'])
+        self.log.unlink()
+        self.assertEqual(json.loads(self.command('history show 1'))['text'], 'recoverable')
 
     def test_forget_maps_memory_ids_to_event_ids(self):
         self.add(type='function_call', call_id='before', name='exec_command', arguments='{"cmd":"true"}')

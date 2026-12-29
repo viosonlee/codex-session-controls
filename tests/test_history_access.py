@@ -380,7 +380,7 @@ class AccessTests(unittest.TestCase):
         self.assertIn('invalid_recall', self.command('A', 'handoff status'))
         self.assertEqual(self.command('A', 'handoff show'), final)
 
-    def test_old_source_schema_accepts_grant_and_keeps_event_numbers_on_append(self):
+    def grant_legacy_source(self):
         with journal('legacy', self.root) as memory:
             memory.db.execute('''CREATE TABLE history_sources (
                 generation INTEGER PRIMARY KEY, session_id TEXT, file TEXT,
@@ -389,10 +389,24 @@ class AccessTests(unittest.TestCase):
         self.append('legacy', type='agent_message', message='old schema first event')
         self.sync('legacy')
         self.history('C', 'grant legacy')
+
+    def test_old_source_schema_accepts_grant_and_keeps_event_numbers_on_append(self):
+        self.grant_legacy_source()
         self.append('legacy', type='agent_message', message='old schema later event')
         self.sync('legacy')
         self.assertEqual(self.history('C', 'show legacy#1')['text'], 'old schema first event')
         self.assertEqual(self.history('C', 'show legacy#2')['text'], 'old schema later event')
+
+    def test_legacy_index_keeps_existing_grant_when_archived_and_rebuilt(self):
+        self.grant_legacy_source()
+        self.assertEqual(self.history('legacy', 'archive on')['events'], 1)
+        self.append('legacy', type='agent_message', message='second')
+        self.sync('legacy')
+        self.assertEqual(self.history('legacy', 'archive rebuild')['copied'], 2)
+        (self.root / 'legacy.jsonl').unlink()
+        for key, body in ((1, 'old schema first event'), (2, 'second')):
+            item = self.history('C', f'show legacy#{key}')
+            self.assertEqual((item['source'], item['text']), ('archive', body))
 
     def test_reset_fences_tool_only_records_even_without_a_task_started_event(self):
         self.append('A', 'response_item', type='function_call', name='exec_command', call_id='before',
