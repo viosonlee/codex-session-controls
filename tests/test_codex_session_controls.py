@@ -1,13 +1,14 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 
 from codex_session_controls.commands import CommandError, execute_command, parse_command
-from codex_session_controls.install import install, uninstall
+from codex_session_controls.install import hook_command, install, registered, uninstall
 from codex_session_controls.state import load_state, session_controls_home, session_path
 
 
@@ -23,9 +24,9 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(parse_command(":cs replies 75"), "replies 75")
         self.assertEqual(parse_command(" /CS status "), "status")
         self.assertEqual(parse_command("!cs on"), "on")
-        self.assertEqual(parse_command(":vcc replies 75"), "replies 75")
-        self.assertEqual(parse_command(" /VCC status "), "status")
-        self.assertEqual(parse_command("!vcc on"), "on")
+        self.assertIsNone(parse_command(":vcc replies 75"))
+        self.assertIsNone(parse_command(" /VCC status "))
+        self.assertIsNone(parse_command("!vcc on"))
         self.assertIsNone(parse_command("please use cs"))
 
     def test_help_is_multiline_and_default_command_works(self):
@@ -33,7 +34,7 @@ class CommandTests(unittest.TestCase):
         self.assertIn("\n", help_text)
         self.assertNotIn(r"\n", help_text)
         self.assertIn(":cs update", help_text)
-        self.assertIn("The old :vcc prefix", help_text)
+        self.assertNotIn(":vcc", help_text)
         self.assertIn("defaults updated", execute_command("a", "default context 90", self.root))
 
     def test_sessions_are_isolated(self):
@@ -100,8 +101,14 @@ class HookTests(unittest.TestCase):
             self.assertIn("every 75", result["reason"])
             self.assertEqual(load_state("sid-a", root).compression.reply_threshold, 75)
             old_alias = run(":vcc status")
-            self.assertEqual(old_alias["decision"], "block")
-            self.assertIn("session: sid-a", old_alias["reason"])
+            self.assertNotIn("decision", old_alias)
+            note = run(":cs memory set plan first line\nsecond line")
+            self.assertEqual(note["decision"], "block")
+            self.assertIn("first line second line", run(":cs memory list")["reason"])
+            old_prefix = run('!VCC rule add "first line\nsecond line')
+            self.assertNotIn("decision", old_prefix)
+            self.assertNotIn(":cs memory", run(":cs memory list")["reason"])
+            self.assertNotIn("decision", run(":css\nordinary text"))
         finally:
             import shutil
             shutil.rmtree(root)
@@ -126,6 +133,31 @@ class StatePathTests(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
+    def test_cleanup_targets_only_legacy_handler_in_this_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = home / "hooks.json"
+            checkout = Path(__file__).resolve().parents[1]
+            def legacy(repo):
+                command = shlex.join([sys.executable, str(repo / "codex_vcc" / "hook.py")])
+                return {"type": "command", "command": command, "statusMessage": "Applying VCC command"}
+            other = legacy(home)
+            group = {"hooks": [legacy(checkout), other], "description": "keep"}
+            old = {"hooks": {"UserPromptSubmit": [group]}}
+            path.write_text(json.dumps(old))
+            self.assertNotIn("UserPromptSubmit", registered(home))
+            self.assertTrue(install(home)[1])
+            self.assertFalse(install(home)[1])
+            groups = json.loads(path.read_text())["hooks"]["UserPromptSubmit"]
+            self.assertEqual(groups, [{"hooks": [other], "description": "keep"},
+                                      {"hooks": [{"type": "command", "command": hook_command()}]}])
+            self.assertTrue(uninstall(home)[1])
+            remaining = json.loads(path.read_text())
+            self.assertEqual(remaining, {"hooks": {"UserPromptSubmit": [groups[0]]}})
+            path.write_text(json.dumps(old))
+            self.assertTrue(uninstall(home)[1])
+            self.assertEqual(json.loads(path.read_text()), remaining)
+
     def test_install_merges_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

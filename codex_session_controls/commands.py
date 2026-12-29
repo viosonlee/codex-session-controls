@@ -30,7 +30,7 @@ from .state import (
 from .update import UpdateError, update_project
 from .transcript import find_rollout, resume_recording, sync
 
-COMMAND_RE = re.compile(r"^\s*(?::|/|!)(?:cs|vcc)(?:\s+(.*?))?\s*$", re.IGNORECASE)
+COMMAND_RE = re.compile(r"^\s*[:/!]cs(?=\s|$)", re.IGNORECASE)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -40,7 +40,7 @@ class CommandError(ValueError):
 
 def parse_command(prompt: str) -> str | None:
     match = COMMAND_RE.match(prompt or "")
-    return match.group(1) or "" if match else None
+    return prompt[match.end():].strip() if match else None
 
 
 def _integer(value: str, name: str, minimum: int = 1, maximum: int | None = None) -> int:
@@ -333,7 +333,6 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs update [--check] — fetch and fast-forward from origin without overwriting local changes",
             ":cs help — show this help",
             "Thresholds trigger local snapshots. Codex controls native compaction.",
-            "The old :vcc prefix remains available as an alias.",
         ])
     if action == 'history':
         from .history_query import run

@@ -68,7 +68,7 @@ def _message(payload: dict) -> tuple[str, str] | None:
         return ('commentary', body) if role == 'assistant' else None
     if role == 'user' and (body.lstrip().startswith(('<environment_context>', '<turn_aborted>', '<permissions instructions>',
                                                      '# AGENTS.md instructions', '<skill>', '<user_instructions>'))
-                           or re.match(r'^\s*[:/!](cs|vcc)(?:\s|$)', body, re.I)):
+                           or re.match(r'^\s*[:/!]cs(?:\s|$)', body, re.I)):
         return None
     return role, body
 

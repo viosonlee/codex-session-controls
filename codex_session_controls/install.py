@@ -51,8 +51,8 @@ def _write(path: Path, value: dict[str, Any]) -> None:
             pass
 
 
-def _is_ours(handler: Any) -> bool:
-    return isinstance(handler, dict) and handler.get("type") == "command" and str(handler.get("command", "")) == hook_command()
+def _matches(handler: Any, command: str) -> bool:
+    return isinstance(handler, dict) and handler.get("type") == "command" and handler.get("command") == command
 
 
 def registered(home: Path | None = None) -> list[str]:
@@ -63,7 +63,8 @@ def registered(home: Path | None = None) -> list[str]:
 
 
 def _contains(groups: list) -> bool:
-    return any(_is_ours(handler) for group in groups if isinstance(group, dict)
+    command = hook_command()
+    return any(_matches(handler, command) for group in groups if isinstance(group, dict)
                for handler in group.get("hooks", []))
 
 
@@ -86,28 +87,33 @@ def _configure(path: Path, enabled: bool) -> tuple[Path, bool]:
             groups = hooks.get(name, [])
             if not isinstance(groups, list):
                 raise RuntimeError(f"hooks.json {name} must be an array")
-            if _contains(groups) == enabled:
+            original = groups
+            if name == "UserPromptSubmit":
+                legacy = Path(__file__).resolve().parents[1] / "codex_vcc" / "hook.py"
+                groups = _remove(groups, shlex.join([sys.executable, str(legacy)]))
+            if enabled and not _contains(groups):
+                groups = [*groups, {"hooks": [{"type": "command", "command": hook_command()}]}]
+            elif not enabled:
+                groups = _remove(groups, hook_command())
+            if groups == original:
                 continue
             changed = True
-            if enabled:
-                groups.append({"hooks": [{"type": "command", "command": hook_command()}]})
+            if groups:
                 hooks[name] = groups
             else:
-                hooks[name] = _remove(groups)
-                if not hooks[name]:
-                    del hooks[name]
+                del hooks[name]
         if changed:
             _write(path, data)
         return path, changed
 
 
-def _remove(groups: list) -> list:
+def _remove(groups: list, command: str) -> list:
     kept = []
     for group in groups:
-        if not isinstance(group, dict) or not group.get("hooks"):
+        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list) or not group["hooks"]:
             kept.append(group)
             continue
-        handlers = [item for item in group["hooks"] if not _is_ours(item)]
+        handlers = [item for item in group["hooks"] if not _matches(item, command)]
         if handlers:
             kept.append(dict(group, hooks=handlers))
     return kept

@@ -30,7 +30,9 @@ From a checkout of this repository:
 python3 -m codex_session_controls.cli install
 ```
 
-Run install again when upgrading from 0.1. Review the four handlers in Codex
+Run install again when upgrading from 0.1. It also removes the former
+`codex_vcc/hook.py` handler for the same checkout and interpreter.
+Review the four handlers in Codex
 with `/hooks` (UserPromptSubmit, SessionStart, Stop and PreCompact). Codex skips
 untrusted hooks. Check registration with `python3 -m codex_session_controls.cli doctor`.
 Remove the handlers using the same Python interpreter and checkout:
@@ -94,9 +96,8 @@ sending it to the model:
 :cs help
 ```
 
-Each session is isolated by its Codex session ID. The old `:vcc` command prefix
-remains available as a compatibility alias. Use `:cs` in the Codex TUI; an
-unknown slash command can be rejected before the hook runs.
+Each session is isolated by its Codex session ID. Use `:cs` in the Codex TUI;
+an unknown slash command can be rejected before the hook runs.
 
 The update command requires a Git checkout with an `origin` remote and a clean
 working tree. It only fast-forwards the current branch; it refuses local edits
