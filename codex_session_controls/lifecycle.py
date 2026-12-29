@@ -316,8 +316,9 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
             memory.add('user', query, turn)
         # Leave the handoff prompt its own budget. Don't mark excerpts as delivered.
         if pending_handoff:
-            notice = ('当前会话已请求交接。请先输出带有 SESSION_HANDOFF 标记的最终交接回复，'
-                      '不要继续执行新的业务工作。')
+            notice = render_handoff_prompt(memory.meta['handoff_material']) or (
+                '当前会话已请求交接。请停止业务工作，只输出完整 SESSION_HANDOFF。'
+                '严格按首次交接提示中的全部章节顺序填写，并保留唯一首尾标记。')
             context = notice
         else:
             context = _context(state, memory, items, previous)

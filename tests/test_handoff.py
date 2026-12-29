@@ -696,6 +696,18 @@ class HandoffTests(unittest.TestCase):
         self.assertIn('baseline turn: 1', status)
         self.assertNotIn('paused reply', execute_command('sid', 'memory list', self.root))
 
+    def test_token_and_turn_thresholds_report_combined_trigger(self):
+        self.policy(token_threshold=100, reserve_tokens=10, turn_threshold=3, reserve_turns=1)
+        with journal('sid', self.root) as memory:
+            memory.meta.update(last_total_tokens=90, last_context_window=1000)
+            for turn in ('a', 'b'):
+                memory.add('user', f'prompt {turn}', turn)
+                memory.add('assistant', f'answer {turn}', turn)
+        result = handle({'hook_event_name': 'Stop', 'session_id': 'sid',
+                         'last_assistant_message': 'final', 'turn_id': 'c'}, self.root)
+        self.assertEqual(result.get('decision'), 'block')
+        self.assertIn('trigger: token_and_turn', execute_command('sid', 'handoff status', self.root))
+
     def test_turn_id_deduplicates_retries_and_99_turns_triggers(self):
         self.policy(token_threshold=1000000, turn_threshold=100, reserve_turns=1)
         for turn in ('a', 'b'):
@@ -848,6 +860,32 @@ class HandoffTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'schema': 1, 'recall': False}))
         self.assertEqual(load_state('legacy', self.root).schema, 4)
+
+    def test_handoff_config_updates_thresholds_and_status_budget(self):
+        status = execute_command('sid', 'handoff config token 120 turn 12 reserve-tokens 20 reserve-turns 2 attempts 3', self.root)
+        self.assertIn('token threshold: 120', status)
+        self.assertIn('turn threshold: 12', status)
+        self.assertIn('tokens remaining: unknown', status)
+        self.assertEqual(load_state('sid', self.root).handoff.max_attempts, 3)
+        with self.assertRaises(ValueError):
+            execute_command('sid', 'handoff config unknown 1', self.root)
+
+    def test_replacing_handoff_archives_previous_file(self):
+        from datetime import datetime, timezone
+        material = {'goal': None, 'latest_request': None, 'progress': None, 'decisions': None,
+                    'constraints': None, 'pending': None,
+                    'recall': {'enabled': False, 'mode': 'auto', 'scope': 'session',
+                               'old_session_id': 'sid', 'keywords': [], 'commands': [':cs scope session', ':cs recall off']},
+                    'recent_messages': [], 'shared_notes': [], 'rules': []}
+        first = handoff.render_deterministic_handoff(material)
+        stamp = datetime.now(timezone.utc).isoformat()
+        handoff.save_handoff(self.root, 'sid', trigger='manual', snapshot_id=1,
+                             material=material, final_output=first, created_at=stamp, epoch=1)
+        handoff.save_handoff(self.root, 'sid', trigger='manual', snapshot_id=2,
+                             material=material, final_output=first, created_at=stamp + 'x', epoch=2)
+        archives = list((self.root / 'handoffs' / 'history' / 'sid').glob('*.md'))
+        self.assertEqual(len(archives), 1)
+        self.assertIn(first, archives[0].read_text())
 
     def test_manual_now_overrides_disabled_automatic_policy(self):
         self.assertIn('handoff: off', execute_command('sid', 'handoff off', self.root))

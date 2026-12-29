@@ -239,7 +239,11 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"max attempts: {state.handoff.max_attempts}",
         f"state: {meta.get('handoff_state', 'idle')}",
         f"epoch turns: {stats.epoch_turns} / {state.handoff.turn_cutoff} ({stats.quality})",
+        f"turns remaining: {max(0, state.handoff.turn_cutoff - stats.epoch_turns)}",
         f"session turns: {stats.total_turns} ({stats.quality})",
+        f"tokens used: {meta.get('last_total_tokens') if isinstance(meta.get('last_total_tokens'), int) else 'unknown'}",
+        f"token cutoff: {state.handoff.token_cutoff(meta.get('last_context_window'))}",
+        f"tokens remaining: {max(0, state.handoff.token_cutoff(meta.get('last_context_window')) - meta.get('last_total_tokens', 0)) if isinstance(meta.get('last_total_tokens'), int) else 'unknown'}",
         f"epoch: {meta.get('handoff_epoch', 0)}; baseline turn: {stats.baseline}",
         f"attempts: {meta.get('handoff_attempts', 0)}",
         f"trigger: {meta.get('handoff_trigger') or 'none'}",
@@ -255,8 +259,24 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
 def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                      cwd: Path | None, transcript_path: str | None) -> str:
     action = tokens[0].lower() if tokens else 'status'
+    if action == 'config':
+        if len(tokens) < 3 or len(tokens[1:]) % 2:
+            raise CommandError('usage: handoff config token N turn N reserve-tokens N reserve-turns N attempts N')
+        names = {'token': 'token_threshold', 'turn': 'turn_threshold',
+                 'reserve-tokens': 'reserve_tokens', 'reserve-turns': 'reserve_turns',
+                 'attempts': 'max_attempts'}
+        updated = {}
+        for name, raw in zip(tokens[1::2], tokens[2::2]):
+            if name not in names:
+                raise CommandError(f'unknown handoff setting: {name}')
+            minimum = 0 if name.startswith('reserve-') else 1
+            updated[names[name]] = _integer(raw, name, minimum)
+        state = update_state(session_id, lambda current: [setattr(current.handoff, key, value)
+                                                          for key, value in updated.items()], root)
+        with journal(session_id, root) as memory:
+            return _handoff_status(state, memory)
     if len(tokens) != 1 or action not in {'status', 'on', 'off', 'now', 'show', 'reset'}:
-        raise CommandError('usage: handoff status|on|off|now|show|reset')
+        raise CommandError('usage: handoff status|config|on|off|now|show|reset')
     # Use the same lock order as ordinary hooks. Sync, baseline and the returned
     # status must refer to the same journal transaction.
     with locked_file(session_path(session_id, root)), journal(session_id, root) as memory:
@@ -321,7 +341,7 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs hybrid N P [keep M] — use reply or context threshold",
             ":cs reset — restore defaults for this session",
             ":cs recall on|off|auto|passive|deep|last|stats",
-            ":cs handoff status|on|off|now|show|reset",
+            ":cs handoff status|config|on|off|now|show|reset",
             ":cs history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
             ":cs history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE",
             ":cs history show SESSION#ID | search TEXT --session SESSION",

@@ -68,6 +68,7 @@ sending it to the model:
 :cs handoff status          # show thresholds and current state
 :cs handoff now             # request a handoff after the next normal reply
 :cs handoff on|off
+:cs handoff config token 250000 turn 100 reserve-tokens 12000 reserve-turns 1 attempts 1
 :cs handoff show            # recover or preview the current handoff
 :cs handoff reset           # restart turn counting and handoff evidence, not history
 
@@ -103,6 +104,23 @@ The update command requires a clean Git checkout. It fast-forwards the current
 branch from its upstream on `origin`, or from the same branch name on `origin`
 when there is no upstream. It refuses other upstreams and local-only commits.
 The next hook invocation uses the updated code.
+
+## Natural-language handoff controls (Codex Skill)
+
+Open this checkout in Codex and select [codex-session-handoff](.agents/skills/codex-session-handoff/SKILL.md)
+from `/skills` or invoke it explicitly:
+
+```text
+$codex-session-handoff 当前自动交接开启了吗？还剩多少轮？
+$codex-session-handoff 开启自动交接，上限设为 20 万 Token、80 轮，预留 15000 Token。
+$codex-session-handoff 只请求一次交接，不改变自动开关。
+```
+
+The skill previews changes, asks for confirmation unless explicitly waived,
+and verifies the result with the current thread's CLI. It does not enable hooks
+or change defaults. Without a usable CLI or thread ID, it suggests manual
+`:cs` commands. To use it across projects, copy the skill directory into
+`~/.agents/skills/` and make `codex-session-controls` available on PATH.
 
 ## Terminal and clients without hooks
 
@@ -267,6 +285,9 @@ its own prompt without additional recall.
   For older redaction versions, keywords are rebuilt from surviving masked
   messages only. Use `:cs handoff show` for a fresh copy instead of reusing
   an old reply that may contain keywords whose source was trimmed.
+- Automatic handoff is off for new sessions until enabled with `:cs handoff on`.
+  Tune token/turn thresholds, reserves and attempts with `:cs handoff config`.
+  Replaced handoffs are archived under `handoffs/history/<session-id>/`.
 - Handoff defaults to a 250,000-token threshold and a 100-turn threshold. It
   reserves 12,000 tokens and one turn for the final response. The first `Stop`
   near either limit returns a continuation instruction. The next `Stop`

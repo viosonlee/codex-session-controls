@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 from typing import Any
 
@@ -388,6 +389,15 @@ def save_handoff(root: Path, session_id: str, *, trigger: str | None,
         redact(final_output.strip()),
         "",
     ])
+    if path.is_file():
+        history = path.parent / "history" / session_id
+        history.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stamp = re.sub(r"[^0-9A-Za-z._-]", "_", created_at)
+        archived = history / f"{stamp}.md"
+        if archived.exists():
+            archived = history / f"{stamp}-{epoch}.md"
+        shutil.copy2(path, archived)
+        os.chmod(archived, 0o600)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
