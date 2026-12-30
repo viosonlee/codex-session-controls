@@ -61,6 +61,7 @@ PY
 | --- | --- | --- |
 | Hook input and CLI dispatch | [hook.py](codex_session_controls/hook.py), [cli.py](codex_session_controls/cli.py), [commands.py](codex_session_controls/commands.py) | [Command tests](tests/test_codex_session_controls.py) |
 | Recording, recall and snapshots | [lifecycle.py](codex_session_controls/lifecycle.py), [transcript.py](codex_session_controls/transcript.py), [memory.py](codex_session_controls/memory.py) | [Memory](tests/test_memory.py), [recall](tests/test_history_recall.py) |
+| Compaction recovery and storage | [fidelity.py](codex_session_controls/fidelity.py), [storage.py](codex_session_controls/storage.py) | [Fidelity](tests/test_fidelity.py), [retention](tests/test_storage.py) |
 | Handoff policy and recovery | [state.py](codex_session_controls/state.py), [handoff.py](codex_session_controls/handoff.py) | [Model policy](tests/test_handoff_model_policy.py), [events](tests/test_handoff_events.py), [validation](tests/test_handoff.py) |
 | History and access | [history.py](codex_session_controls/history.py), [history_query.py](codex_session_controls/history_query.py), [history_access.py](codex_session_controls/history_access.py) | [Access](tests/test_history_access.py), [queries](tests/test_history_query.py) |
 | Exports and interfaces | [redaction.py](codex_session_controls/redaction.py), [archive.py](codex_session_controls/archive.py), [mcp.py](codex_session_controls/mcp.py) | [Masking](tests/test_redaction.py), [archive](tests/test_history_archive.py), [MCP](tests/test_mcp.py) |

@@ -357,6 +357,69 @@ def _evidence(items, events, turns, query):
         yield item
 
 
+def recovery_events(db: sqlite3.Connection, session: str, root: Path, retained: list[int]) -> list[dict]:
+    """Revalidate a small window of local tool pairs and the latest progress update."""
+    # Never run a full-text history query or follow grants on a compact restart.
+    recent = db.execute("""SELECT id FROM history_events WHERE kind='tool_result'
+                           ORDER BY id DESC LIMIT 16""")
+    results = [row[0] for row in recent] + retained[:3]
+    pairs = {}
+    if results:
+        placeholders = ','.join('?' for _ in results)
+        for left, right in db.execute(f"""SELECT * FROM history_tool_pairs
+                WHERE result_event_id IN ({placeholders})""", results):
+            pairs[left], pairs[right] = right, left
+    ids = list(pairs)
+    progress = db.execute("SELECT max(id) FROM history_events WHERE kind='commentary'").fetchone()[0]
+    if progress:
+        ids.append(progress)
+    if not ids:
+        return []
+
+    placeholders = ','.join('?' for _ in ids)
+    rows = db.execute(f"""SELECT e.*, s.file, s.path, s.start_offset, s.end_offset AS boundary,
+                         {source_uid_column(db)} AS source_uid
+                         FROM history_events e JOIN history_sources s USING(generation)
+                         WHERE s.session_id=? AND e.id IN ({placeholders})
+                         AND e.end_offset-e.offset<=131072 ORDER BY e.id""", [session, *ids]).fetchall()
+    events, turns = {}, {}
+    with ExitStack() as stack:
+        sources = Sources(stack, session, root)
+        for row in rows:
+            key = row['id']
+            partner = pairs.get(key)
+            item = sources.read(row)
+            item.update(session_id=session, ref=f'{session}#{key}', paired_id=partner,
+                        paired_ref=f'{session}#{partner}' if partner else None)
+            events[key] = item
+            turns[key] = row['generation'], row['attempt'], row['turn_id']
+
+    # Exclude history lookups and never infer a result from an adjacent command.
+    eligible = {i['id']: i for i in _candidates(events, turns, None, '', 'search')}
+    tools = [i for i in eligible.values() if i['paired_id'] in eligible]
+    leads = list(_evidence(tools, eligible, turns, 'failure'))
+    latest = next((i for i in reversed(tools) if i['kind'] == 'tool_call'), None)
+    if latest and not any(i['id'] == latest['id'] for i in leads):
+        output = eligible[latest['paired_id']]
+        leads.append(dict(latest, reason='recent_tool', status=_status(output), result=_preview(output)))
+    if progress in eligible:
+        leads.insert(0, dict(eligible[progress], reason='latest_progress'))
+    # Keep paired references, source and integrity visible alongside both
+    # previews without spending the recovery budget on duplicate call IDs.
+    excerpts = []
+    for item in leads[:4]:
+        brief = dict(_preview(item), scope='history')
+        brief.pop('call_id')
+        brief['preview'] = excerpt(brief['preview'], '', 100)
+        if 'result' in brief:
+            result = brief['result']
+            brief['result'] = {key: result[key] for key in (
+                'id', 'ref', 'paired_ref', 'source', 'integrity', 'redacted')}
+            brief['result']['preview'] = excerpt(result['preview'], '', 120)
+        excerpts.append(brief)
+    return excerpts
+
+
 def _query(db, sources, action, args, cursor, limit, *, current_turn=None, indexed_messages=None):
     if action == 'show':
         key = _number(args[0])

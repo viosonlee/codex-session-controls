@@ -200,6 +200,12 @@ before rebuilding or cleaning an archive.
   and may hide a whole message if a value is ambiguous. Rebuild with the
   original logs available to restore the correct text boundaries.
 
+The separate [storage policy](commands.md#storage-and-retention) can expire
+an entire old session and its archive when the archive budget is exceeded.
+Use `:cs storage protect ID` to keep both. A history grant protects its
+participants while the grant exists. Removing the grant can make them
+eligible for future maintenance.
+
 ## Read-only MCP history tools
 
 Replace `SESSION_ID` with the full ID of the reading session. Run this

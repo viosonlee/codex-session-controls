@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from .memory import shared_path
 from .redaction import redact
-from .state import session_path
+from .state import locked_file, session_path
 
 _USAGE = 'history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE'
 DENIED = 'history access denied; the source cannot be verified for this session'
@@ -120,9 +120,12 @@ def change(reader: str, args: list[str], root: Path, cwd: Path) -> str:
             if redact(sid) != sid:
                 raise ValueError('invalid session ID')
     path = root / 'history' / 'catalog.sqlite3'
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.touch(mode=0o600, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db, db:
+    # A grant cannot arrive between the cleanup eligibility check and retirement.
+    with locked_file(root / 'storage.json'), ExitStack() as stack:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.touch(mode=0o600, exist_ok=True)
+        db = stack.enter_context(closing(sqlite3.connect(path)))
+        stack.enter_context(db)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('BEGIN IMMEDIATE')

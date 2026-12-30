@@ -236,6 +236,9 @@ All paths are relative to the [state directory](../SECURITY.md#local-files).
   notes include commands to select the scope and recall mode. After reset,
   shared notes remain searchable but are not automatically copied into the
   handoff, since they belong to a separate history.
+- [Storage cleanup](commands.md#storage-and-retention) can trim older
+  handoff versions in retained sessions. Expiring a session removes its
+  drafts and final handoff too. Use `:cs storage protect ID` to keep them.
 
 ## Natural-language handoff controls (Codex Skill)
 

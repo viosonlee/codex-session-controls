@@ -13,7 +13,11 @@
 | 查找之前失败的命令 | `:cs history errors` |
 | 固定本会话的工作规则 | `:cs rule add 提交前先运行测试` |
 | 保存一份可用于恢复上下文的快照 | `:cs snapshot` |
+| 在当前会话每次压缩后提示 Agent 主动核对历史 | `:cs fidelity on` |
+| 已经丢失细节时，排队恢复一次 | `:cs fidelity recover` |
 | 预览可以复制给新会话的交接稿 | `:cs handoff show` |
+| 查看插件占用空间和清理策略 | `:cs storage status` |
+| 只预览清理计划，不写入文件 | `:cs storage clean --dry-run` |
 
 ## 快速开始
 
@@ -57,6 +61,14 @@ model: demo-large
 automatic match: no
 ```
 
+### 压缩后如何接着做长任务
+
+如果已经压缩过多次，可以单独发送 `:cs fidelity recover`，再正常发送「继续之前的任务」。插件会在下一次符合条件的提示中附上恢复清单和可用的历史摘录。这个命令只排队一次，不改变自动开关。
+
+希望以后每次压缩都核对时，在当前会话发送 `:cs fidelity on`。用 `:cs fidelity status` 查看开关和排队状态，`:cs fidelity off` 关闭并取消排队。新会话默认关闭。此功能需要启用本地录制和召回，无需开启交接或归档。
+
+插件会优先提供原始目标、用户修正、决策依据、待办和近期工具结果等线索，提示 Agent 通过历史编号主动核实缺失细节。自动选取仅限本会话，受上下文预算和索引覆盖限制。Agent 是否继续查询取决于模型和可用工具。查看[保真模式说明](docs/commands.md#fidelity-after-compaction)了解触发条件和限制。
+
 ### 什么时候会自动交接
 
 新会话默认使用 `auto` 模式，内置前缀列表为空，自动交接关闭。可自行设置一个或多个模型名前缀。模型名以其中**任意一个**开头就开启监控，匹配区分大小写，供应商不限。达到下方任一用量触发点后才会请求交接。
@@ -93,6 +105,35 @@ automatic match: no
 - 默认数据目录是 `~/.codex/session-controls/`。会话消息以明文存储，自动召回的片段、规则和交接材料可能进入模型上下文。归档默认关闭。
 - 复制交接稿不会授权新会话读取旧历史。单独授权会持续覆盖指定来源已索引的记录和后续新增记录，直到撤销。用 `:cs history sessions` 查看权限，用 `:cs history revoke A` 撤销，`A` 需替换为完整来源会话 ID。
 
+### 怎样安全地释放空间
+
+**自动清理默认关闭。** Storage 策略对同一插件数据目录内的所有会话生效。先分开发送下面三条只读命令。
+
+```text
+:cs storage status
+:cs storage list
+:cs storage clean --dry-run
+```
+
+用 `:cs storage inspect ID` 查看指定会话的相对文件名、大小、记录数和保护原因。将 `ID` 换成完整会话 ID。需要长期保留时，先执行 `:cs storage protect ID`，再预览一次。用 `:cs storage unprotect ID` 解除手动保护，其他保护条件仍然有效。
+
+| 配置项 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `days` | 90 | 收到明确的 `SessionEnd` 后至少经过的天数 |
+| `keep` | 30 | 最近结束的会话中，免于整会话删除的数量 |
+| `snapshots` | 20 | 每个保留会话至少留下的最新快照数。更早的手动、压缩前、正式交接快照和交接引用的快照也保留 |
+| `versions` | 5 | 每个保留会话留下的交接历史版本数，不含当前正式稿和草稿 |
+| `max-mib` | 1024 | 插件总空间软预算，超出时可压缩有空闲页的数据库 |
+| `archive-mib` | 256 | 单独的归档软预算。可核实归属的归档总量超标时，才会从符合整会话删除条件的最早会话开始回收归档及对应索引 |
+
+例如 `:cs storage config days 120 keep 40` 只改两个字段，其他值保持不变。各项接受正整数。修改配置后请重新预览。当前会话、活动或结束状态不明的会话、手动保护的会话、授权链涉及的会话和等待交接或恢复的会话会跳过维护。即使超预算也可能无法释放足够空间。
+
+**`:cs storage clean` 会重新计算并执行计划，删除后无法撤销。** 预览中的 `expire` 为 `age` 或 `archive_budget` 时，会删除该会话的本地消息、会话笔记、所有快照、事件索引、交接文件及相应归档。即使总量未超标，未归档的旧会话也可能到期。`expire` 为空时仍可能裁剪旧自动快照和交接版本。只希望压缩符合条件的数据库时用 `:cs storage optimize`。执行后检查 `failures`、各项 `result` 和 `reclaimed_bytes`，中途出错可能只完成一部分。
+
+清理保留会话设置、固定规则、诊断、保护策略和 `.retired` 标记。Codex 原始日志、共享笔记和授权不受影响。标记保存清理时间、旧编号上限和可用的日志位置指纹，不包含正文或日志路径。重新打开会话或替换日志时，会跳过匹配的旧内容。其余已有记录的时间必须晚于清理时间且不晚于当前时间，后续实时追加可接受无时间戳的记录。请保留标记并统一使用支持 Storage 的版本。旧版本不会识别这个标记。
+
+确认接受上述范围后，可用 `:cs storage auto on` 开启自动清理。成功处理 `SessionEnd` 后触发，间隔至少 24 小时，不在后台定时运行。`:cs storage auto off` 停止后续自动清理。实际清理和压缩需要 POSIX 文件锁及目录描述符支持。详见[空间管理命令](docs/commands.md#storage-and-retention)。
+
 ## 常见问题
 
 **可以在另一台电脑安装吗？** 可以。在目标电脑上重新运行安装步骤并检查 Hook 信任状态。直接复制 `hooks.json` 会带上旧电脑的路径，安装也不会自动同步会话和授权。详见[安装、升级与卸载](docs/setup.md)。
@@ -103,7 +144,12 @@ automatic match: no
 python3 -m codex_session_controls.cli current handoff status
 ```
 
-**可以用自然语言吗？** 仓库附带[交接设置技能](.agents/skills/codex-session-handoff/SKILL.md)和[历史召回技能](.agents/skills/codex-history-recall/SKILL.md)。在项目内可发送 `$codex-session-handoff 当前自动交接开启了吗？`。
+**可以用自然语言吗？** 仓库附带[历史召回与保真技能](.agents/skills/codex-history-recall/SKILL.md)、[交接设置技能](.agents/skills/codex-session-handoff/SKILL.md)和[空间管理技能](.agents/skills/codex-session-storage/SKILL.md)。在项目内可以这样说。
+
+- `$codex-history-recall 开启本会话的保真模式，以后每次压缩后自动核对。`
+- `$codex-history-recall 现在找回之前的用户修正和最后一次复测结果，接着做。`
+- `$codex-session-handoff 当前自动交接开启了吗？`
+- `$codex-session-storage 只预览清理计划，说明会删除哪些会话，先不要执行。`
 
 ## 更多资料
 

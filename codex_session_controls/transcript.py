@@ -41,11 +41,12 @@ def resume_recording(session_id: str, root: Path, path: str | None, *,
             memory.meta.pop('cursor', None)
 
 
-def _after_resume(timestamp: str | None, resumed_at: float) -> bool:
+def _after_resume(timestamp: str | None, resumed_at: float, *, until: float | None = None) -> bool:
     if not isinstance(timestamp, str):
         return False
     try:
-        return datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp() > resumed_at
+        value = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp()
+        return resumed_at < value and (until is None or value <= until)
     except (ValueError, OverflowError, OSError):
         return False
 
@@ -175,10 +176,22 @@ def _cursor(memory: Memory, stream: BinaryIO, path: Path, size: int, identity: s
     return cursor
 
 
-def _entries(stream: BinaryIO, cursor: dict, session_id: str, *, model_only: bool = False) -> Iterator[Record]:
+def _entries(stream: BinaryIO, cursor: dict, session_id: str, *, model_only: bool = False,
+             retired: dict | None = None) -> Iterator[Record]:
     # A legacy or paused cursor may be past the first session_meta. Only that
     # header identifies this file. Forks can contain additional parent headers.
     start = cursor['offset']
+    verified_end = 0
+    if retired:
+        # A replaced file or a newly enabled usage meter can replay the entire
+        # rollout. Only accept undated records from subsequent live appends.
+        if not start:
+            size = os.fstat(stream.fileno()).st_size
+            cursor.setdefault('retired_limit', size)
+            end = retired['offset']
+            if 0 < end <= size and _guard(stream, end) == retired['guard']:
+                verified_end = end
+        now = time()
     if start and 'seen_meta' not in cursor:
         stream.seek(0)
         # The first header can start before the pause boundary and finish
@@ -232,6 +245,13 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str, *, model_only: boo
             if entry['payload'].get('id', session_id) != session_id:
                 raise ValueError('transcript session mismatch')
             cursor['seen_meta'] = True
+        if retired and entry.get('type') != 'session_meta':
+            if offset < verified_end:
+                continue
+            stamp = entry.get('timestamp')
+            if (stamp is not None or offset < cursor.get('retired_limit', 0)) and not _after_resume(
+                    stamp, retired['at'], until=now):
+                continue
         yield Record(offset, end, checksum, entry, prefix)
 
 
@@ -321,7 +341,7 @@ def handoff_model(memory: Memory, session_id: str, path: str | Path | None,
             # A context that was already partial at that point is also older.
             if live:
                 cursor['live_until'] = stat.st_size
-            for record in _entries(stream, cursor, session_id, model_only=True):
+            for record in _entries(stream, cursor, session_id, model_only=True, retired=memory.meta.get('retirement')):
                 entry = record.entry
                 payload = entry['payload']
                 if entry.get('type') == 'session_meta':
@@ -420,6 +440,7 @@ def _count_response(memory: Memory, record: Record, session_id: str) -> bool:
 def _metered_entries(memory: Memory, stream: BinaryIO, cursor: dict, session_id: str,
                      policy: HandoffPolicy | None, *, enabling: bool = False) -> Iterator[Record]:
     enabled = policy is not None and (policy.enabled or memory.meta['handoff_state'] == 'armed')
+    retired = memory.meta.get('retirement')
     if not (enabled or enabling):
         if memory.meta.pop('request_metered', None) == _REQUEST_METER_VERSION:
             # Remember where counting stopped. A model switch back should only
@@ -427,7 +448,7 @@ def _metered_entries(memory: Memory, stream: BinaryIO, cursor: dict, session_id:
             pause = {key: cursor[key] for key in ('file', 'offset', 'seen_meta') if key in cursor}
             pause['guard'] = _guard(stream, cursor['offset'])
             memory.meta['request_pause'] = pause
-        yield from _entries(stream, cursor, session_id)
+        yield from _entries(stream, cursor, session_id, retired=retired)
         return
     version = memory.meta.get('request_metered')
     if version != _REQUEST_METER_VERSION:
@@ -456,7 +477,7 @@ def _metered_entries(memory: Memory, stream: BinaryIO, cursor: dict, session_id:
             # recovered samples in that same prefix.
             at_reset = (version is True and memory.meta.get('request_reset_at') ==
                         memory.meta.get('model_requests', 0))
-            for record in _entries(stream, replay, session_id):
+            for record in _entries(stream, replay, session_id, retired=retired):
                 if record.end_offset > cursor['offset']:
                     break
                 _count_response(memory, record, session_id)
@@ -469,7 +490,7 @@ def _metered_entries(memory: Memory, stream: BinaryIO, cursor: dict, session_id:
     # An unlabelled sample can immediately precede its owner. Resolve that
     # pair before exposing a parent's context peak to the token guard.
     pending = None
-    for record in _entries(stream, cursor, session_id):
+    for record in _entries(stream, cursor, session_id, retired=retired):
         local = _count_response(memory, record, session_id)
         if pending is not None:
             if local or _count_response(memory, pending, session_id):
@@ -524,6 +545,8 @@ def sync_usage(memory: Memory, path: str | Path | None, handoff: HandoffPolicy |
                 cursor['offset'] = offset
                 if 'seen_meta' in previous:
                     cursor['seen_meta'] = previous['seen_meta']
+                if 'retired_limit' in previous:
+                    cursor['retired_limit'] = previous['retired_limit']
             for record in _metered_entries(memory, stream, cursor, session_id, handoff, enabling=enabling):
                 payload = record.entry['payload']
                 if payload.get('type') == 'token_count':

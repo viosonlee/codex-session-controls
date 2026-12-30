@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 from typing import Any, Callable, Iterator
 try:
@@ -121,6 +122,8 @@ class SessionState:
     rules: list[Rule] = field(default_factory=list)
     recall_mode: str = "auto"
     scope: str = "session"
+    fidelity: bool = False
+    fidelity_pending: bool = False
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["schema"] = SCHEMA
@@ -291,6 +294,8 @@ def _normalize(raw: dict[str, Any], session_id: str, *, defaults: bool = False) 
         rules=rules,
         recall_mode=raw.get("recall_mode") if raw.get("recall_mode") in ("auto", "passive", "deep") else "auto",
         scope=raw.get("scope") if raw.get("scope") in ("project", "global") else "session",
+        fidelity=raw.get("fidelity") is True,
+        fidelity_pending=raw.get("fidelity_pending") is True,
     )
 
 def load_defaults(root: Path | None = None) -> dict[str, Any]:
@@ -330,9 +335,18 @@ def save_state(state: SessionState, root: Path | None = None) -> None:
 @contextmanager
 def locked_file(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a+", encoding="utf-8") as lock:
+    target = path.with_suffix(".lock")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
+    if target.is_symlink():
+        raise ValueError('unsafe lock file')
+    with os.fdopen(os.open(target, flags, 0o600), 'r+b') as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('unsafe lock file')
         if fcntl is not None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if not os.path.samestat(info, target.lstat()):
+            raise ValueError('lock file changed')
         yield
 
 @contextmanager

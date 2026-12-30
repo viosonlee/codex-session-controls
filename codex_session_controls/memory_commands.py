@@ -53,6 +53,10 @@ def run(state: SessionState, tokens: list[str], root: Path, cwd: Path) -> str:
             return _manage(shared, args)
     with journal(state.session_id, root) as memory:
         db = memory.db
+        if (memory.meta.get('last_event') == 'SessionEnd'
+                and ((action == 'memory' and args and args[0].lower() == 'set')
+                     or (action == 'snapshot' and not args))):
+            memory.meta['storage_active'] = True
         if action == 'memory':
             return _manage(memory, args)
         if action == 'snapshot':

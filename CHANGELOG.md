@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Added opt-in, session-local fidelity reviews after compaction. Use
+  `:cs fidelity on` for automatic reviews or `:cs fidelity recover` before a
+  normal prompt for a one-time review. The checklist links available task
+  excerpts to local history and highlights recent failures and follow-up checks.
+  The history recall skill supports natural-language controls and can verify
+  missing details immediately without queuing another review.
+- Added directory-wide storage reports, cleanup previews, per-session
+  protection, SQLite optimization and optional cleanup after `SessionEnd`.
+  Automatic cleanup starts off. Review `:cs storage clean --dry-run` before
+  applying the [retention policy](docs/commands.md#storage-and-retention).
+  The session storage skill can explain affected sessions and settings.
+- Retained manual, pre-compaction and handoff checkpoints during trimming.
+  Expired sessions keep their settings and a retirement marker to prevent
+  old references from pointing at unrelated new evidence. Upgrade all hooks
+  and CLI installations together before using cleanup.
+
 ## 0.4.0
 
 ### Upgrade

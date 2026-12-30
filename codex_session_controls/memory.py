@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from typing import Iterator, NamedTuple
 
 from .handoff import marked, matches_handoff_request
@@ -72,10 +73,42 @@ def shared_path(scope: str, root: Path, cwd: Path) -> Path:
     return root / "shared" / f"project-{key}.sqlite3"
 
 
+def retirement_cursor(cursor: object) -> dict:
+    """Keep only a validated byte boundary and its fingerprint, never a path."""
+    if not isinstance(cursor, dict):
+        return {}
+    offset, guard = cursor.get('offset'), cursor.get('guard')
+    if (type(offset) is int and 0 < offset < 2**63 and cursor.get('guard_offset', offset) == offset
+            and isinstance(guard, str) and re.fullmatch('[a-f0-9]{64}', guard)):
+        return dict(offset=offset, guard=guard)
+    return {}
+
+
+def retirement_marker(path: Path) -> dict | None:
+    marker = path.with_suffix('.retired')
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError('unsafe session retirement marker')
+    retired = json.loads(marker.read_text(encoding='utf-8'))
+    if (not isinstance(retired, dict) or retired.get('session_id') != path.stem
+            or any(type(retired.get(key)) is not int or not 0 <= retired[key] < 2**63
+                   for key in ('messages', 'snapshots', 'history_events', 'retired_at'))
+            or not retired['retired_at']
+            or (('offset' in retired or 'guard' in retired) and not retirement_cursor(retired))):
+        raise ValueError('invalid session retirement marker')
+    return retired
+
+
 @contextmanager
 def open_memory(path: Path) -> Iterator[Memory]:
     with database(path) as db:
-        memory = Memory(db)
+        retired = None
+        if path.parent.name == 'sessions' and not db.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone():
+            retired = retirement_marker(path)
+        memory = Memory(db, retired=retired)
         memory.session_db_path = path
         yield memory
         db.execute("INSERT OR REPLACE INTO metadata VALUES (1, ?)", (json.dumps(memory.meta),))
@@ -101,23 +134,32 @@ class HandoffTurnStats(NamedTuple):
 
 
 class Memory:
-    def __init__(self, db: sqlite3.Connection):
+    def __init__(self, db: sqlite3.Connection, *, retired: dict | None = None):
         self.db = db
+        sequence = 'AUTOINCREMENT' if retired else ''
         db.execute("CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY, data TEXT)")
-        db.execute("""CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY, source TEXT UNIQUE, role TEXT, body TEXT, created TEXT,
+        db.execute(f"""CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY {sequence}, source TEXT UNIQUE, role TEXT, body TEXT, created TEXT,
             label TEXT, replaced_by INTEGER, turn_id TEXT)""")
         # SQLite migrations are intentionally additive so old session databases
         # remain readable and retain their source-based de-duplication markers.
         columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
         if "turn_id" not in columns:
             db.execute("ALTER TABLE messages ADD COLUMN turn_id TEXT")
-        db.execute("""CREATE TABLE IF NOT EXISTS snapshots (
-            id INTEGER PRIMARY KEY, boundary INTEGER, reason TEXT, created TEXT, keep_count INTEGER,
+        db.execute(f"""CREATE TABLE IF NOT EXISTS snapshots (
+            id INTEGER PRIMARY KEY {sequence}, boundary INTEGER, reason TEXT, created TEXT, keep_count INTEGER,
             highlights TEXT)""")
         db.execute("CREATE TABLE IF NOT EXISTS completed_turns (turn_id TEXT PRIMARY KEY)")
         row = db.execute("SELECT data FROM metadata WHERE id=1").fetchone()
         self.meta = json.loads(row[0]) if row else {}
+        if retired:
+            # Reuse the existing resume boundary. Do not backfill a retired
+            # rollout, or let old IDs point at unrelated new evidence.
+            self.meta['resumed_at'] = retired['retired_at'] / 1_000_000_000
+            self.meta['retirement'] = dict(at=self.meta['resumed_at'], offset=retired.get('offset', 0),
+                                           guard=retired.get('guard'))
+            db.executemany('INSERT INTO sqlite_sequence(name,seq) VALUES (?,?)',
+                           ((key, retired[key]) for key in ('messages', 'snapshots', 'history_events')))
         # Only pre-upgrade messages can have synthetic assistant line breaks.
         if 'legacy_message_boundary' not in self.meta:
             self.meta['legacy_message_boundary'] = db.execute(
@@ -335,6 +377,10 @@ class Memory:
         boundary = self.db.execute("SELECT coalesce(max(id),0) FROM messages").fetchone()[0]
         previous = self.db.execute("SELECT * FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
         if previous and previous['boundary'] == boundary and previous['keep_count'] == keep:
+            # A reused automatic checkpoint can become a durable restore point.
+            if (reason in ('manual', 'precompact', 'handoff')
+                    and previous['reason'] not in ('manual', 'precompact', 'handoff')):
+                self.db.execute('UPDATE snapshots SET reason=? WHERE id=?', (reason, previous['id']))
             return previous['id']
         # Extract references from new messages only. Later edits and deletions apply to restores too.
         highlights = json.loads(previous['highlights']) if previous else {}

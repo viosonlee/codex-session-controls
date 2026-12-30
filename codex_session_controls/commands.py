@@ -135,11 +135,39 @@ def _format_compression(compression: Compression) -> str:
     return f"hybrid (every {compression.reply_threshold} or {compression.context_percent}%; keep {compression.keep_replies})"
 
 
+def _fidelity_status(state: SessionState) -> str:
+    mode = 'on' if state.fidelity else 'off'
+    pending = 'queued' if state.fidelity_pending else 'none'
+    paused = state.compression.mode == 'native' or not state.recall
+    return f"fidelity: {mode}; recovery: {pending}" + (" (paused)" if paused else "")
+
+
+def _fidelity_command(session_id: str, args: list[str], root: Path | None) -> str:
+    action = args[0].lower() if args else 'status'
+    if len(args) > 1 or action not in ('status', 'on', 'off', 'recover'):
+        raise CommandError('usage: fidelity on|off|status|recover')
+    if action == 'status':
+        return _fidelity_status(load_state(session_id, root))
+
+    def change(state: SessionState) -> None:
+        if action == 'recover':
+            if state.compression.mode == 'native' or not state.recall:
+                raise CommandError('enable session controls and recall before recovery')
+            state.fidelity_pending = True
+        else:
+            state.fidelity = action == 'on'
+            if not state.fidelity:
+                state.fidelity_pending = False
+
+    return _fidelity_status(update_state(session_id, change, root))
+
+
 def format_status(state: SessionState, *, prefix: str = "") -> str:
     lines = [
         f"{prefix}session: {state.session_id}",
         f"{prefix}snapshots: {_format_compression(state.compression)} (Codex controls compaction)",
         f"{prefix}recall: {state.recall_mode if state.recall else 'off'}; scope: {state.scope}",
+        f"{prefix}{_fidelity_status(state)}",
         f"{prefix}archive: {'on' if state.archive.enabled else 'off'}",
         f"{prefix}handoff: {'on' if state.handoff.enabled else 'off'}; token threshold: {state.handoff.token_threshold}; turn threshold: {state.handoff.turn_threshold}",
         f"{prefix}handoff mode: {state.handoff.mode} (model prefix: {state.handoff.model_prefix or 'unset'})",
@@ -171,6 +199,7 @@ def _reset_state(state: SessionState, root: Path | None) -> None:
     state.compression = Compression(**raw["compression"])
     state.recall = bool(raw.get("recall", True))
     state.recall_mode = raw['recall_mode']
+    state.fidelity = state.fidelity_pending = False
     state.scope = 'session'
     state.rules = []
     state.handoff = HandoffPolicy(**raw.get('handoff', {}))
@@ -473,6 +502,7 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs hybrid N P [keep M] — use reply or context threshold",
             ":cs reset — restore defaults for this session",
             ":cs recall on|off|auto|passive|deep|last|stats",
+            ":cs fidelity on|off|status|recover — review this session after compaction or once on the next prompt",
             ":cs handoff status|config|on|off|auto|now|show|reset",
             ":cs handoff auto — match any case-sensitive model prefix (off when unset)",
             ':cs handoff config model-prefix PREFIX[,PREFIX...] — replace this session’s list, use "" to clear',
@@ -481,6 +511,10 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
             ":cs history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE",
             ":cs history archive status|verify|on|off|sync|rebuild|clean",
+            ":cs storage status | list | inspect ID | protect ID | unprotect ID — shared across sessions",
+            ":cs storage clean --dry-run — preview irreversible cleanup before running clean",
+            ":cs storage clean | optimize | auto on|off — automatic cleanup starts off",
+            ":cs storage config days 90 keep 30 snapshots 20 versions 5 max-mib 1024 archive-mib 256",
             ":cs history show SESSION#ID | search TEXT --session SESSION",
             ":cs memory list | search TEXT | show ID | set KEY TEXT | forget ID",
             ":cs scope session|project|global — select the notes store",
@@ -492,6 +526,9 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs help — show this help",
             "Thresholds trigger local snapshots. Codex controls native compaction.",
         ])
+    if action == 'storage':
+        from .storage import run
+        return run(root or session_controls_home(), session_id, tokens[1:])
     if action == 'history':
         from .history_query import run
         from .history_access import change
@@ -507,6 +544,8 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
         return benchmark()
     if action == "default":
         return _default_command(tokens[1:], root)
+    if action == 'fidelity':
+        return _fidelity_command(session_id, tokens[1:], root)
     if action == 'handoff':
         return _handoff_command(session_id, tokens[1:], root or session_controls_home(),
                                 cwd=cwd, transcript_path=transcript_path, model=model, turn_id=turn_id)
@@ -531,6 +570,8 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
                 _reset_state(state, root)
             else:
                 state.compression = _policy_from_tokens(tokens, state.compression)
+            if state.compression.mode == 'native':
+                state.fidelity_pending = False
             if paused and state.compression.mode != "native":
                 resume_recording(session_id, root or session_controls_home(), transcript_path,
                                  handoff=state.handoff)
@@ -549,11 +590,14 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
         settings = _recall_settings([token.lower() for token in tokens[1:]])
         def set_recall(current: SessionState) -> None:
             current.recall = settings['recall']
+            if not current.recall:
+                current.fidelity_pending = False
             current.recall_mode = settings.get('recall_mode', current.recall_mode)
         state = update_state(session_id, set_recall, root)
         return f"recall {state.recall_mode if state.recall else 'off'}"
     if action in ('memory', 'snapshot', 'restore', 'doctor', 'recall'):
-        return memory_commands.run(load_state(session_id, root), tokens, root or session_controls_home(), cwd or Path.cwd())
+        with locked_file(session_path(session_id, root)):
+            return memory_commands.run(load_state(session_id, root), tokens, root or session_controls_home(), cwd or Path.cwd())
     if action == "rule":
         result: str = ""
         def change(state: SessionState) -> None:

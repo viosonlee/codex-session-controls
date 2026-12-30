@@ -80,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not path.is_file():
                     raise ValueError('missing transcript file')
                 with journal(sid, root) as memory:
+                    if memory.meta.get('last_event') == 'SessionEnd':
+                        memory.meta['storage_active'] = True
                     memory.meta['archive_enabled'] = bool(state.archive.enabled)
                     sync(memory, path, sid, handoff=state.handoff)
                     if memory.meta['archive_enabled']:

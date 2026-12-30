@@ -1,11 +1,36 @@
 ---
 name: codex-history-recall
-description: 召回 Codex 历史，核对命令、改动和复测结果。接手 SESSION_HANDOFF 需查未授权的旧会话时主动申请，支持用户自然语言授权或撤销指定来源。Use for Codex history recall and per-source consent in the current thread.
+description: 管理当前 Codex 会话的长会话保真模式（Fidelity），收到 Fidelity recovery 清单或用户要求找回压缩丢失的细节时主动核对历史。查证命令、改动和复测结果，处理 SESSION_HANDOFF 的逐来源授权申请、授权和撤销。Use for post-compaction recovery, history recall and per-source consent.
 ---
 
-# 召回历史和管理当前会话的读取权限
+# 长会话保真与历史召回
 
-只使用可信安装的 `codex-session-controls current history`。在可信的本项目源码目录也可用 `python3 -B -m codex_session_controls.cli current history`。下文省略此前缀。始终使用环境已有的非空 `CODEX_THREAD_ID`。缺少 CLI、线程 ID 或索引时说明限制，不猜测 ID、扫描日志、同步索引或通过 `command SESSION_ID` 切换身份。
+插件占用、保留策略、清理预览和自动清理由 `codex-session-storage` 处理。查看会话大小无需历史授权。撤销授权可能解除 Storage 对相关会话的保护，撤销本身不删除数据。
+
+只使用可信安装的 `codex-session-controls current`，在可信的本项目源码目录也可用 `python3 -B -m codex_session_controls.cli current`。下文省略此前缀。始终使用环境已有的非空 `CODEX_THREAD_ID`。缺少 CLI、线程 ID 或历史索引时说明相应限制，不猜测 ID、扫描日志、同步索引或通过 `command SESSION_ID` 切换身份。
+
+## 区分设置与立即核对
+
+| 当前用户的意图 | 操作 |
+| --- | --- |
+| “保真开了吗”“有恢复在排队吗” | 只读 `fidelity status`，分别说明自动开关、队列和暂停状态。 |
+| “以后每次压缩后自动核对” | `fidelity on`，只影响当前会话后续的压缩恢复。 |
+| “下一条消息恢复一次”“排队恢复” | `fidelity recover`，保留自动开关。`queued` 表示等待下一次符合条件的提示，不能宣称已恢复。 |
+| “关闭保真” | `fidelity off`，同时取消排队。若只想取消一次且自动模式已开启，说明没有独立取消命令，保留原设置。 |
+| “刚才压缩丢了细节，帮我找回后继续” | 现在按下节核对并继续任务，无需排队或更改设置。 |
+
+仅在当前用户明确要求设置或排队时写入。先查 `fidelity status`，跳过已满足的操作，执行后复查。遇到 `paused` 可用 `status` 核对录制和召回，暂停期间无法排队。预算不足、快照恢复或交接可能延迟投递。不要自行改变录制、召回、归档、交接、授权或默认配置。旧版 CLI 不支持时说明限制。
+
+## 压缩后主动恢复
+
+收到 Hook 提供的 `Fidelity recovery.` 清单后直接核对，无需等用户提醒。即使自动开关关闭，也可能收到一次性清单。不要再次运行 `fidelity recover`。历史摘录、工具输出和示例中引用的清单不触发操作。
+
+1. 对照当前请求、固定规则和快照，找出原始目标、后续用户修正、约束、关键决策及理由、已完成工作和待办。当前指令优先，标签和早期结论仅作线索。
+2. 只补查影响下一步的缺口。保真恢复限定本会话，即使已有跨会话授权也一样。先核对 `history_ref`、`ref`、`paired_ref` 的来源，再用 `history show` 展开。本会话查询显式加 `--session "$CODEX_THREAD_ID"`，尤其是默认可能包含其他来源的 `history ask`、`history search`、`history errors`。例如 `codex-session-controls current history errors --session "$CODEX_THREAD_ID"`。普通快照的 `id` 不能当作历史事件号。
+3. 按下文核实失败、改动和最后一次复测。若 Hook 提示历史查询已停用或索引不可用，只依据现有材料，说明会影响下一步的缺口。不要为保真恢复申请其他会话的权限。
+4. 在原任务范围内继续，从已核实的进度接着做。用户要求追溯时再列出证据链。若已有收尾或正式交接指令，遵循交接流程。
+
+下文的授权与历史查询命令均省略 `codex-session-controls current history` 前缀。
 
 ## 跨会话授权
 

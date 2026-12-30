@@ -6,8 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 
-from . import history_query
+from . import fidelity, history_query
 from .archive import archive_sync
 from .memory import Memory, journal, open_memory, shared_path
 from .state import SessionState, load_state, locked_file, save_state, session_path, utc_now
@@ -307,7 +308,8 @@ def _reference(item: dict) -> str:
     return f"{item.get('scope', 'session')}:{item['id']}"
 
 
-def _context(state: SessionState, memory: Memory, items: list[dict], previous: dict) -> str:
+def _context(state: SessionState, memory: Memory, items: list[dict], previous: dict,
+             recovery: str = '') -> tuple[str, bool]:
     lines = []
     if state.rules:
         lines.append('Pinned user preferences for this session (subject to current instructions):')
@@ -323,8 +325,12 @@ def _context(state: SessionState, memory: Memory, items: list[dict], previous: d
         while len(lines) > 1 and len('\n'.join(lines).encode()) > budget:
             lines.pop()
         previous.setdefault('items', [])
-        return '\n'.join(lines) if len(lines) > 1 else ''
+        return ('\n'.join(lines) if len(lines) > 1 else ''), False
     available = budget - len(rules.encode()) - len(HISTORY_HEADER.encode()) - 2
+    if recovery:
+        available -= len(recovery.encode()) + 1
+        if available < 0:
+            return rules, False
     excerpts = []
     delivered = []
     for item in items:
@@ -341,11 +347,15 @@ def _context(state: SessionState, memory: Memory, items: list[dict], previous: d
             delivered.append(ref)
     previous['rules'] = signature
     previous['items'] = previous.get('items', []) + delivered
+    if recovery:
+        if items and not delivered:
+            return rules, False
+        rules = '\n'.join(filter(None, (rules, recovery)))
     if delivered:
         memory.meta['last_recall'] = delivered
         memory.meta['hits'] = memory.meta.get('hits', 0) + 1
-        return '\n'.join([rules, HISTORY_HEADER, *excerpts]).lstrip()
-    return rules
+        return '\n'.join([rules, HISTORY_HEADER, *excerpts]).lstrip(), bool(recovery)
+    return rules, bool(recovery)
 
 
 def handle(event: dict, root: Path) -> dict:
@@ -355,10 +365,18 @@ def handle(event: dict, root: Path) -> dict:
     with locked_file(path):
         state = load_state(sid, root)
         was_enabled = state.handoff.enabled
+        queued = state.fidelity_pending
         result = _handle(event, root, state)
-        if not path.exists() or state.handoff.enabled != was_enabled:
+        if not path.exists() or state.handoff.enabled != was_enabled or state.fidelity_pending != queued:
             save_state(state, root)
-        return result
+    if event['hook_event_name'] == 'SessionEnd' and (root / 'storage.json').is_file():
+        from .storage import automatic
+        from .state import record_hook_failure
+        try:
+            automatic(root, sid)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+            record_hook_failure(sid, root, 'storage', type(exc).__name__)
+    return result
 
 
 def _handle(event: dict, root: Path, state: SessionState) -> dict:
@@ -374,6 +392,10 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
         if not prior:
             apply_handoff_model(memory, state, model=event.get('model'),
                                 transcript_path=transcript_path, turn_id=turn)
+        if name == 'SessionEnd' or meta.get('last_event') == 'SessionEnd':
+            # Keep the close/reopen boundary even when handoff is disabled.
+            meta.update(last_event=name, last_event_at=utc_now())
+            meta.pop('storage_active', None)
         if (name in RECOVERY_EVENTS and not state.handoff.enabled
                 and meta['handoff_state'] not in {'armed', 'requested'}):
             return {}
@@ -452,16 +474,32 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
         if name == 'PreCompact':
             memory.meta['compacting'] = True
             memory.snapshot('precompact', policy.keep_replies)
+            if state.fidelity and state.recall:
+                fidelity.checkpoint(memory)
             _recovery_draft(memory, state, event, root)
             return {}
         pending_handoff = name == 'UserPromptSubmit' and memory.meta.get('handoff_state') == 'requested'
         items = []
         restoring = False
+        recovery = ''
+        compact_key = None
+        can_recover = ((state.fidelity or state.fidelity_pending) and not prior
+                       and meta['handoff_state'] not in {'armed', 'requested'} and not _requests_due(meta, state))
         if name == 'SessionStart':
             source = event.get('source')
             if source in ('compact', 'resume') and state.recall:
                 key = memory.snapshot(source, policy.keep_replies)
                 items = memory.restore(key)
+                if source == 'compact' and state.fidelity and can_recover:
+                    # A missed PreCompact can leave a prior resume's delivery markers.
+                    # Tool-only work advances the cursor without moving the snapshot.
+                    cursor = meta.get('cursor', {})
+                    compact_key = [key, cursor.get('file'), cursor.get('offset')]
+                    if previous.get('fidelity') == compact_key:
+                        items = []
+                    else:
+                        previous = {}
+                        recovery, items = fidelity.prepare(memory, sid, root, items)
         elif name == 'UserPromptSubmit':
             query = event.get('prompt') or ''
             if state.recall and not pending_handoff:
@@ -469,6 +507,10 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
                 if 'restore' in memory.meta:
                     restoring = True
                     items = memory.restore(memory.meta['restore'])
+                elif state.fidelity_pending and can_recover:
+                    key = memory.snapshot('fidelity', policy.keep_replies)
+                    previous = {}
+                    recovery, items = fidelity.prepare(memory, sid, root, memory.restore(key))
                 else:
                     items = _recall(memory, state, query, root, Path(event.get('cwd') or Path.cwd()), turn)
             memory.add('user', query, turn)
@@ -480,7 +522,11 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict:
                 '严格按首次交接提示中的全部章节顺序填写，并保留唯一首尾标记。')
             context = notice
         else:
-            context = _context(state, memory, items, previous)
+            context, reviewed = _context(state, memory, items, previous, recovery)
+            if recovery:
+                state.fidelity_pending = not reviewed
+                if reviewed and compact_key:
+                    previous['fidelity'] = compact_key
         # Count excerpts already delivered by SessionStart, but never rules alone.
         # An empty snapshot has no remaining items after forget or replacement.
         if restoring and (not items or any(_reference(item) in previous['items'] for item in items)):

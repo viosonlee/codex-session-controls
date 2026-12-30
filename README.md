@@ -12,7 +12,11 @@ Python 3.10+ and SQLite. It needs no third-party Python packages at runtime.
 | Find a past failure and inspect its evidence | `:cs history errors` |
 | Pin an instruction for this session | `:cs rule add Run tests before handing off` |
 | Save a checkpoint for later recall | `:cs snapshot` |
+| Ask the agent to check this session’s history after each compaction | `:cs fidelity on` |
+| Queue one review of details already lost | `:cs fidelity recover` |
 | Preview a summary to copy into another session | `:cs handoff show` |
+| Check local disk usage and the cleanup policy | `:cs storage status` |
+| Preview cleanup without changing files | `:cs storage clean --dry-run` |
 
 ## Quick start
 
@@ -68,6 +72,12 @@ and an estimated request budget. Check `:cs help` for the installed command set.
   context usage, with `keep 20`. Codex controls native compaction. Automatic
   recall can add up to three excerpts to a prompt. Use `:cs recall off` to
   pause recall or `:cs off` to pause local recording, snapshots and injection.
+- **Fidelity.** Send `:cs fidelity recover` and then a normal prompt to review
+  missing details once. Use `:cs fidelity on` to request a review after each
+  compaction in this session. It starts off. Check `:cs fidelity status` or
+  cancel with `:cs fidelity off`. The [recovery checklist](docs/commands.md#fidelity-after-compaction)
+  includes available excerpts and prompts the agent to verify gaps. Further
+  lookups depend on the agent and its tools.
 - **Handoff.** Automatic handoff starts off with an empty prefix list. Use
   `:cs handoff config model-prefix demo-` for one prefix in this session.
   Use `:cs default handoff model-prefix demo-,Lab/` for two in new sessions.
@@ -80,21 +90,48 @@ and an estimated request budget. Check `:cs help` for the installed command set.
   recalled excerpts and handoff material can enter model context. History
   archives start off. A copied handoff grants no access to another session.
 
+## Manage local storage
+
+Automatic cleanup starts **off**. The policy covers every session under the
+same plugin data directory. Start with `:cs storage status`, then
+`:cs storage list` and `:cs storage clean --dry-run`. Check the proposed
+session IDs, especially actions with `expire`. Use `:cs storage protect ID`
+to keep a session intact and preview again.
+
+**`:cs storage clean` permanently applies a fresh plan.** By default an
+entire session must have ended at least 90 days ago and fall outside the
+30 most recently ended sessions. Archived sessions also require pressure
+on the separate 256 MiB archive budget. Retained sessions can still lose
+older automatic snapshots and handoff versions. Current, active, protected,
+pending and grant-linked sessions are skipped. Original Codex logs and
+shared notes remain untouched.
+
+Use `:cs storage optimize` to compact eligible databases without expiring
+records. Only enable `:cs storage auto on` if you want the cleanup policy to
+run at session end, at most once per 24 hours. `:cs storage auto off` stops
+future runs. See the [storage reference](docs/commands.md#storage-and-retention)
+for limits, retained files and reopening a cleaned session.
+
 ## Documentation
 
 | Guide | Contents |
 | --- | --- |
 | [Setup and troubleshooting](docs/setup.md) | Second computer, client support, wheel install, upgrades and removal |
-| [Command reference](docs/commands.md) | Status, statistics, snapshots, recall, rules, notes and defaults |
+| [Command reference](docs/commands.md) | Status, snapshots, fidelity, recall, storage, rules, notes and defaults |
 | [Handoff guide](docs/handoff.md) | Trigger budgets, model changes, drafts and recovery |
 | [History guide](docs/history.md) | Verified events, authorization, revocation, archives and read-only MCP |
 | [Security and privacy](SECURITY.md) | Local files, data sharing and reporting sensitive issues |
 | [Contributing](CONTRIBUTING.md) | Source map, isolated tests, benchmarks and pull requests |
 
-Prefer natural language? This checkout includes two Codex skills.
+Prefer natural language? This checkout includes three Codex skills.
 [Session handoff](.agents/skills/codex-session-handoff/SKILL.md) helps you
 inspect and adjust the current session. [History recall](.agents/skills/codex-history-recall/SKILL.md)
-helps you verify past work and manage access to a named source.
+helps you verify past work, manage fidelity and control access to a named
+source. Try `$codex-history-recall Enable fidelity for this session` or
+`$codex-history-recall Check the latest test result now and continue`.
+[Session storage](.agents/skills/codex-session-storage/SKILL.md) can explain
+disk use and preview retention changes. Try
+`$codex-session-storage Preview cleanup and explain which sessions would expire`.
 
 ## License
 

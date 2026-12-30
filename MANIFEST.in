@@ -5,3 +5,4 @@ include docs/setup.md docs/commands.md docs/handoff.md
 include docs/history.md docs/history-recall-plan.md
 include .agents/skills/codex-history-recall/SKILL.md
 include .agents/skills/codex-session-handoff/SKILL.md
+include .agents/skills/codex-session-storage/SKILL.md

@@ -11,7 +11,7 @@ For terminal equivalents, see [terminal access](setup.md#terminal-access).
 
 | Command | Result |
 | --- | --- |
-| `:cs` or `:cs status` | Session ID, snapshot policy, recall mode, scope, archive, handoff and pinned rules |
+| `:cs` or `:cs status` | Session ID, snapshot policy, recall mode, scope, fidelity, archive, handoff and pinned rules |
 | `:cs help` | Commands available in the running version |
 | `:cs doctor` | Registration, observed hooks, last failure, transcript availability, search backend and data directory |
 | `:cs recall stats` | Recorded messages, snapshots, recall queries and deliveries |
@@ -52,6 +52,47 @@ On resume, recording skips the paused part of the rollout. If the rollout
 is unavailable at resume or replaced, the new file's first sync imports
 only messages timestamped after resume. Handoff can still monitor usage
 while recording is paused. Use `:cs handoff off` to disable that separately.
+
+## Fidelity after compaction
+
+Fidelity starts off and applies to the current session. It requires active
+recording and recall. It works independently of handoff and archive settings.
+
+| Command | Effect |
+| --- | --- |
+| `:cs fidelity on` | Ask the agent to review the task on each `SessionStart` with source `compact`. |
+| `:cs fidelity status` | Show the automatic switch, a queued review and any recording or recall pause. |
+| `:cs fidelity recover` | Queue one review for the next eligible ordinary prompt. The switch stays unchanged. |
+| `:cs fidelity off` | Disable automatic reviews and cancel any queued review. |
+
+If the task has already been compacted, send `:cs fidelity recover` on its
+own, then send a prompt such as “Continue the migration and check the last
+failed test.” Repeated requests share one queue entry. An automatic review
+can also satisfy it. A plain resume keeps normal snapshot behavior. A
+queued snapshot restore has priority on an ordinary prompt. Recovery waits
+during a queued or requested handoff and when there is too little space.
+Pausing recording or recall cancels the queue and suspends automatic reviews.
+`:cs reset` turns fidelity off.
+
+The hook uses the existing snapshot, including the original goal, most recent
+request, decisions, constraints and pending work. It also tracks message
+numbers for likely user corrections, decisions and test reports. These
+matches are heuristics. The recovery checklist asks the agent to check gaps
+against the current session's history and respect newer user instructions.
+A client must deliver the hook output, and follow-up queries depend on the
+model and available tools.
+
+The hook checks up to 16 recent tool results, up to three retained result
+references and the latest progress comment. It skips unpaired tools, history
+query echoes and individual event records over 128 KiB. Up to four verified
+history excerpts can accompany snapshot excerpts. The same [context budget](history.md#natural-language-history-recall)
+applies, with pinned rules first. Only the current session is considered,
+even with history grants. `CODEX_SESSION_CONTROLS_HISTORY=0` leaves only the
+journal review. The mode stores reference numbers and uses the existing
+history verification and masking rules. Older events may require a targeted
+lookup. A matching command or nearby edit alone does not establish success.
+Use `:cs recall last` for delivered references and `:cs history stats` to
+inspect index coverage.
 
 ## Recall, notes and scope
 
@@ -130,3 +171,104 @@ existing sessions alone. To restart only the handoff period, read about
 
 See the [history guide](history.md) for `ask`, `search`, `show`, `range`,
 file and tool queries, grants, revocation, archive operations and MCP.
+
+## Storage and retention
+
+Storage covers **all sessions in one [plugin data directory](../SECURITY.md#local-files)**.
+Automatic cleanup is off until you enable it. The first three commands below
+and the preview return JSON without writing files. From a terminal, use
+`codex-session-controls current storage clean --dry-run` for the preview.
+
+| Command | Effect |
+| --- | --- |
+| `:cs storage status` | Total file bytes, archive bytes, overages, session counts, policy and last automatic run if available |
+| `:cs storage list` | Session IDs by decreasing size, end times, `recent` and `protected_by` reasons |
+| `:cs storage inspect ID` | Relative filenames, sizes, counts and SQLite free page bytes for one ID |
+| `:cs storage clean --dry-run` | Preview per-session actions and estimated space savings |
+| `:cs storage protect ID` | Exclude a session from trimming, expiration and optimization |
+| `:cs storage unprotect ID` | Remove only the manual protection for that session |
+| `:cs storage config days 120 keep 40` | Change the named fields for the whole directory |
+| `:cs storage clean` | Recalculate and apply the plan immediately, including irreversible deletions |
+| `:cs storage optimize` | Run SQLite `VACUUM` on eligible databases without trimming or expiring records |
+| `:cs storage auto on` or `:cs storage auto off` | Enable or disable future cleanup on `SessionEnd` |
+
+Replace `ID` with a full session ID. Check the preview before enabling
+automatic cleanup or running `clean`. A preview reserves nothing. A later
+run sees new activity, grants, files and configuration. Manual cleanup works
+with automatic cleanup off. Neither `:cs off` nor `:cs reset` changes this
+directory-wide policy.
+
+### Read a cleanup plan
+
+- **`expire: "age"`** removes an old session without an archive. Both age and
+  recent-session limits must allow it. This can happen even under budget.
+- **`expire: "archive_budget"`** removes the entire eligible session and its
+  archive together. This requires the same age and recent-session checks
+  plus an excess of verified archive files. It applies even when new
+  [archive copies](history.md#optional-archives) are disabled.
+- **`expire: null`** keeps the session. The plan may still trim old automatic
+  snapshots, remove older handoff versions or compact SQLite files.
+  `snapshots` counts individual trims. Expiring a database deletes **all**
+  its snapshots even when this field is zero.
+
+Expiration removes the local journal, session notes, event index, all
+snapshots, handoff drafts, final handoff and recognized versions, and any
+associated archive including retained copies and tombstones. It keeps
+settings, pinned rules, diagnostics and a small `.retired` file. Codex
+rollouts, shared notes, defaults and the grants catalog remain in place.
+There is no undo. Keep backups of material you need.
+
+### Retention settings
+
+`config` accepts one or more field and value pairs. Values are integers from
+1 through 2147483647. Unspecified fields keep their values.
+
+| Field | Default | Applies to |
+| --- | ---: | --- |
+| `days` | 90 | Minimum age since a confirmed end, in 24-hour periods |
+| `keep` | 30 | Most recently ended sessions exempt from whole-session expiration |
+| `snapshots` | 20 | Newest checkpoints kept per retained session |
+| `versions` | 5 | Newest historical handoff files kept per retained session, by modification time |
+| `max-mib` | 1024 | Soft budget for all regular files under the data directory |
+| `archive-mib` | 256 | Separate soft budget for archives, oldest eligible sessions first |
+
+Manual, pre-compaction and final handoff checkpoints, plus the referenced
+handoff snapshot, survive trimming even outside the newest window. A manual
+checkpoint can reuse the previous snapshot ID at the same message boundary.
+The latest handoff and draft stay separate from historical versions.
+
+The current session, sessions without a reliable end, manual protections,
+all participants in history grants, pending recoveries and handoffs are
+excluded from maintenance. A new local note, manual snapshot or CLI sync
+after an end also keeps the session active until another end. A missing
+or unsafe index, an unverifiable archive or a busy database can prevent
+maintenance. A damaged policy or grant catalog stops the run.
+
+One MiB is 1,048,576 bytes. Overages can trigger compaction of databases
+with free pages. Only `managed_archive_bytes` can trigger archive expiration.
+Unverified files can contribute to reported usage. Neither budget overrides
+protection or guarantees a limit. `VACUUM` can temporarily need extra disk
+space. After a run, check `failures`, each action's `result`, `reclaimed_bytes`
+and remaining overages. A result of `incomplete` can mean some files already
+changed. Review a fresh preview before retrying.
+
+### Automatic runs and reopening sessions
+
+After a successful `SessionEnd`, the hook releases the ending session's lock
+and checks whether a run is due. It skips that session. Automatic cleanup
+runs at most once per 24 hours and requires a client that sends this event.
+There is no background service. In `storage status`, `policy.last_run`
+records the start of the attempt in Unix seconds. The hook records it
+before deleting anything. `last_reclaimed_bytes` and `last_failures` appear
+when the attempt finishes. Check `:cs doctor` if these fields remain missing.
+
+Cleanup, optimization and enabling automatic runs require POSIX file locks
+and directory descriptors. Use the same version for the CLI and all hooks.
+Old sessions lacking end information stay protected. Keep the retirement
+marker with the settings. It preserves retired ID ranges, a time boundary
+and an available cursor fingerprint without saving event text or log paths.
+On reopening or replacing the log, the plugin skips a matching retired
+prefix. Other pre-existing entries need a valid timestamp after retirement
+and no later than the current time. Undated live appends can be recorded.
+Older releases do not honor the
+marker and can reimport history. See [local file handling](../SECURITY.md#local-files).
