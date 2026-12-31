@@ -209,7 +209,7 @@ Read [launch requirements and outcomes](handoff.md#start-a-new-session) before e
 | `:cs handoff on` | Enable handoff manually and initialize a new attempt cycle. |
 | `:cs handoff off` | Disable handoff manually and cancel queued or requested work. |
 | `:cs handoff auto` | Remove a manual override and check the current model against this session's list. |
-| `:cs handoff counts reply` | Show the [current turn and previous reply's counts](handoff.md#end-of-reply-counts) in normal replies. Stop reports the remaining budget. This is the default. |
+| `:cs handoff counts reply` | Show the [current turn and last message counts](handoff.md#end-of-reply-counts). Tool completions refresh the request estimate. Stop reports the remaining budget. This is the default. |
 | `:cs handoff counts hook` | Only use the Stop notification. The client controls its visibility. |
 | `:cs default handoff counts reply` or `hook` | Set the display mode for future sessions. |
 | `:cs handoff config model-prefix demo-` | Set one [model prefix](handoff.md#automatic-mode) for this session. Manual overrides stay in effect. |

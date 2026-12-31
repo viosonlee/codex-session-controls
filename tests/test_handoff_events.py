@@ -38,6 +38,14 @@ class HandoffEventTests(unittest.TestCase):
         return dispatch(dict(hook_event_name=name, session_id='sid', cwd=str(self.root),
                              transcript_path=str(self.log), turn_id=kwargs.pop('turn_id', 't'), **kwargs))
 
+    def assert_usage_update(self, usage):
+        result = self.event('PostToolUse')
+        self.assertEqual(set(result), {'hookSpecificOutput'})
+        extra = result['hookSpecificOutput']
+        self.assertEqual(extra['hookEventName'], 'PostToolUse')
+        self.assertIn('累计请求估算 ' + usage, extra['additionalContext'])
+        self.assertNotIn('已达交接触发点', extra['additionalContext'])
+
     def usage(self, *values, window=380000):
         with self.log.open('a') as stream:
             for value in values:
@@ -101,7 +109,7 @@ class HandoffEventTests(unittest.TestCase):
         self.event('PostToolUse')
         self.sample(300000, used=245000)
         self.sample(1000)
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_usage_update('1/2')
         self.assertIn('model requests: 1 / 2', self.command('handoff status'))
         self.assertFalse(self.draft.exists())
         self.sample(2000)
@@ -164,7 +172,7 @@ class HandoffEventTests(unittest.TestCase):
         self.assertIn('model requests: 2 / 90', self.command('handoff on'))
         self.record(1000, None)
         self.response(3)
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_usage_update('3/90')
         self.assertEqual(self.meta()['model_requests'], 3)
 
     def test_id_only_and_distinct_ids_with_equal_totals_survive_replay(self):
@@ -201,7 +209,7 @@ class HandoffEventTests(unittest.TestCase):
     def test_identified_response_replayed_without_id_never_arms_a_handoff(self):
         self.command('handoff config request 3 reserve-requests 1')
         self.response(1)
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_usage_update('1/2')
         self.write('token_usage_record', thread_id='sid', thread_token_usage=dict(total_tokens=1000))
         self.assertEqual(self.event('PostToolUse'), {})
         self.assertEqual(self.meta()['model_requests'], 1)
@@ -212,7 +220,7 @@ class HandoffEventTests(unittest.TestCase):
         self.command('handoff config request 3 reserve-requests 1')
         self.record(1000, None)
         self.record(1000, 'identified')
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_usage_update('1/2')
         self.record(1000, None)
         self.assertEqual(self.event('PostToolUse'), {})
         replacement = self.root / 'replacement'
@@ -243,7 +251,7 @@ class HandoffEventTests(unittest.TestCase):
         self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
         self.command('handoff config request 5')
         self.write('event_msg', type='agent_message', message='new work')
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_usage_update('1/4')
         self.command('handoff config request 2')
         self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
         self.assert_draft('new work')
@@ -337,7 +345,7 @@ class HandoffEventTests(unittest.TestCase):
     def test_long_turn_request_guard_warns_and_saves_before_stop(self):
         for n in range(1, 90):
             self.response(n)
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_usage_update('89/90')
         self.response(10)  # duplicate response
         self.response(90, thread='parent')
         self.assertEqual(self.event('PostToolUse'), {})
@@ -401,7 +409,7 @@ class HandoffEventTests(unittest.TestCase):
         replacement = self.root / 'replacement'
         replacement.write_bytes(self.log.read_bytes())
         replacement.replace(self.log)
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_usage_update('1/2')
         self.assertIn('model requests: 1 / 2', self.command('handoff status'))
         self.sample(40, used=20)
         self.assertIn('hookSpecificOutput', self.event('PostToolUse'))
@@ -441,7 +449,7 @@ class HandoffEventTests(unittest.TestCase):
         self.response(1)
         usage, sample = self.log.read_bytes().splitlines(keepends=True)
         self.log.write_bytes(sample + usage[:-1])
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_usage_update('1/2')
         with self.log.open('ab') as f:
             f.write(b'\n')
         self.assertEqual(self.event('PostToolUse'), {})

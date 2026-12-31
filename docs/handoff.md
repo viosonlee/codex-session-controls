@@ -148,13 +148,16 @@ a short line for Codex to copy at the end of an ordinary main-thread answer.
 This uses a little context and makes no extra model request. The line can
 appear in clients that display only the assistant's answer.
 
-> 会话统计｜第 4 轮｜上次回复结束时：用户输入 3 条，正式回复 3 条，进度 5 条，请求估算 42/90
+> 会话统计｜第 4 轮｜上次回复结束时：用户输入 3 条，正式回复 3 条，进度 5 条｜本轮最近工具完成时：累计请求估算 72/90
 
 - The turn number includes the current turn. Extra inputs in that turn
   keep the same number. A handoff reset leaves the session total intact.
-- Message counts, the request estimate and its cutoff come from the same
-  completed Stop. Later changes to the cutoff leave that record intact.
-  Missing fields are omitted.
+- The initial line uses the last completed Stop. During a tool-heavy turn,
+  `PostToolUse` updates the cumulative request estimate and cutoff when they
+  change. The line labels this new observation separately and keeps the
+  previous message counts. Duplicate callbacks leave the line unchanged.
+  Each update uses a little context. The denominator is the local handoff
+  cutoff. Generating the final answer can consume another request.
 - Codex is asked to skip the line for strict formats, handoffs, progress
   messages and deliverables. It can omit or change the line. The hook skips
   the hint when recording is paused, a handoff is due, or rules and recall

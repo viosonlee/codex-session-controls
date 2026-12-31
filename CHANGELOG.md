@@ -7,7 +7,9 @@
   `PostToolUse` and `Stop` also check for a reminder.
 - With handoff monitoring enabled, ordinary replies show the [current turn
   and previous reply's counts](docs/handoff.md#end-of-reply-counts).
-  Stop reports the remaining request budget after the reply finishes.
+  Tool completions refresh the cumulative request estimate so long turns
+  can show their progress toward the cutoff. Stop reports the remaining
+  request budget after the reply finishes.
   Use `:cs handoff counts hook` for the previous notification-only behavior.
 - Added independent blank and prompted sessions, manual launch of a verified
   handoff and opt-in automatic continuation using the handoff model prefixes.

@@ -74,8 +74,9 @@ for this session. Provider names alone do not enable these features.
   take priority. Use `:cs handoff status` for estimates from configured Magpie providers and
   `:cs pirten status` or `:cs pirten logs` to inspect reminders.
 - With handoff monitoring on, Codex gets a short [counts line](docs/handoff.md#end-of-reply-counts)
-  to copy into ordinary replies. It shows the current turn and counts from
-  the last completed reply. The Stop notification reports the new request
+  to copy into ordinary replies. It shows the current turn and message counts
+  from the last completed reply. Tool completions refresh the cumulative
+  request estimate during long turns. The Stop notification reports the new request
   estimate and remaining budget after the current reply finishes.
   This uses some context and makes no extra model request. Use
   `:cs handoff counts hook` to keep counts out of the answer and rely on

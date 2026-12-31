@@ -319,7 +319,7 @@ def _turn_before_handoff(memory: Memory, state: SessionState, turn: str) -> tupl
 
 
 def _reply_counts(memory: Memory, state: SessionState, event: dict, root: Path, context: str) -> str:
-    """Only quote usage from a completed Stop. This turn's balance comes at Stop."""
+    """Start with the last completed Stop. Tool callbacks can refresh the request count."""
     turn = event.get('turn_id')
     policy = state.handoff
     meta = memory.meta
@@ -331,15 +331,11 @@ def _reply_counts(memory: Memory, state: SessionState, event: dict, root: Path, 
     current = _turn_before_handoff(memory, state, turn)
     if current is None:
         return context
-    number, quality = current
-    line = f"会话统计｜{'约' if quality != 'exact' else ''}第 {number} 轮"
     report = pirten.last_summary(root, state.session_id, meta)
-    if report:
-        detail = '（含自动补充）' if report.get('reminder') is True else ''
-        line += (f"｜上次回复结束时：用户输入 {report['users']} 条{detail}，正式回复 {report['replies']} 条，"
-                 f"进度 {report['commentary']} 条")
-        if 'requests' in report:
-            line += f"，请求估算 {report['requests']}/{report['cutoff']}"
+    prefix = _count_prefix(current, report)
+    line = prefix
+    if report and 'requests' in report:
+        line += f"，累计请求估算 {report['requests']}/{report['cutoff']}"
     hint = ('仅在本轮普通最终回复末尾另起一行，原样附上最新一条统计。用户要求优先。'
             '严格格式（如纯 JSON）、交接稿、进度消息及交付文件中请省略。不要为统计调用工具。\n' + line)
     # Keep instructions outside the untrusted history block. Prefer existing
@@ -347,8 +343,45 @@ def _reply_counts(memory: Memory, state: SessionState, event: dict, root: Path, 
     combined = '\n\n'.join(filter(None, (hint, context)))
     if len(combined.encode()) > _budget(memory):
         return context
-    meta['reply_counts'] = dict(turn=turn, line=line)
+    meta['reply_counts'] = dict(turn=turn, line=line, prefix=prefix)
     return combined
+
+
+def _count_prefix(current: tuple[int, str], report: dict | None) -> str:
+    number, quality = current
+    line = f"会话统计｜{'约' if quality != 'exact' else ''}第 {number} 轮"
+    if report:
+        detail = '（含自动补充）' if report.get('reminder') is True else ''
+        line += (f"｜上次回复结束时：用户输入 {report['users']} 条{detail}，正式回复 {report['replies']} 条，"
+                 f"进度 {report['commentary']} 条")
+    return line
+
+
+def _tool_reply_counts(memory: Memory, state: SessionState, event: dict, root: Path) -> dict:
+    """Use the already reconciled meter, without predicting the final request."""
+    meta, policy = memory.meta, state.handoff
+    turn = event.get('turn_id')
+    footer = meta.get('reply_counts', {})
+    if (not policy.enabled or policy.counts != 'reply' or meta['handoff_state'] != 'idle'
+            or not _main_action(event, state.session_id) or footer.get('turn') != turn
+            or turn == meta.get('interrupted_turn')
+            or turn in meta.get('aborted_turns', ()) or 'handoff_pending_tokens' in meta):
+        return {}
+    used = request_budget.estimate(meta)
+    if used is None or used >= policy.request_cutoff:
+        return {}
+    if not footer.get('prefix'):
+        # An already active turn may have a footer from before tool updates.
+        current = _turn_before_handoff(memory, state, turn)
+        if current is None:
+            return {}
+        footer['prefix'] = _count_prefix(current, pirten.last_summary(root, state.session_id, meta))
+    line = f"{footer['prefix']}｜本轮最近工具完成时：累计请求估算 {used}/{policy.request_cutoff}"
+    hint = '仅更新本轮普通最终回复的统计行，沿用原省略规则，不为统计调用工具。\n' + line
+    if line == footer.get('line') or len(hint.encode()) > _budget(memory):
+        return {}
+    footer['line'] = line
+    return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': hint}}
 
 
 def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Path, turn: str = '') -> list[dict]:
@@ -595,7 +628,7 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict | StopSummary 
                 if name == 'PostModelRequest' or not state.handoff.enabled and meta['handoff_state'] == 'idle':
                     return {}
             if not paused and not _tool_checkpoint_due(meta, state):
-                return {}
+                return _tool_reply_counts(memory, state, event, root)
         if paused and turn:
             # A late transcript write or Stop can arrive after controls are re-enabled.
             memory.meta['paused_turn'] = turn

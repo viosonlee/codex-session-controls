@@ -107,6 +107,11 @@ class ReplyCountsTests(unittest.TestCase):
         self.assertNotIn('还剩', line)
         for n in range(19, 73):
             usage(n)
+        update = self.event('PostToolUse')['hookSpecificOutput']
+        self.assertEqual(update['hookEventName'], 'PostToolUse')
+        line = update['additionalContext'].splitlines()[-1]
+        self.assertIn('本轮最近工具完成时：累计请求估算 72/90', line)
+        self.assertNotIn('还剩', line)
         self.assertEqual(self.event('PostToolUse'), {})
         usage(73)
         answer = 'Done\n' + line
@@ -124,6 +129,31 @@ class ReplyCountsTests(unittest.TestCase):
         status = self.command('handoff status')
         self.assertIn('model requests: 74 / 100', status)
         self.assertIn('last stop requests: 73 / 90 (estimate, 17 remaining)', status)
+
+    def test_tool_counts_replace_the_old_request_total_and_retain_message_counts(self):
+        self.prompt()
+        for n in range(17):
+            self.write('token_usage_record', thread_id='main', response_id=f'r{n}')
+        self.answer('finished')
+        self.write('event_msg', type='task_complete', turn_id='one')
+        self.write('event_msg', type='task_started', turn_id='two')
+        self.assertIn('累计请求估算 17/90', self.prompt('two'))
+        for n in range(17, 71):
+            self.write('token_usage_record', thread_id='main', response_id=f'r{n}')
+        for turn, kw in (('one', {}), ('two', dict(agent_type='worker')), ('two', dict(stop_hook_active=True))):
+            self.assertEqual(self.event('PostToolUse', turn, **kw), {})
+        result = self.event('PostToolUse', 'two', tool_response='private_detail')
+        line = result['hookSpecificOutput']['additionalContext'].splitlines()[-1]
+        self.assertIn('第 2 轮｜上次回复结束时：用户输入 1 条', line)
+        self.assertIn('累计请求估算 71/90', line)
+        self.assertNotIn('17/90', line)
+        self.assertNotIn('private_detail', str(result))
+        self.assertIn('last stop requests: 17 / 90', self.command('handoff status'))
+        self.write('token_usage_record', thread_id='main', response_id='r71')
+        self.assertIn('72/90', str(self.event('PostToolUse', 'two')))
+        self.command('handoff counts hook')
+        self.write('token_usage_record', thread_id='main', response_id='r72')
+        self.assertEqual(self.event('PostToolUse', 'two'), {})
 
     def test_legacy_footer_still_gets_fresh_stop_balance(self):
         line = '会话统计｜第 1 轮｜提交时请求估算 18/90，距交接线还剩 72 次'

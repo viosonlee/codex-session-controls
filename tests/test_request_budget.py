@@ -236,6 +236,22 @@ class RequestBudgetTests(unittest.TestCase):
         self.assertIn('last stop requests: 3 / 90 (estimate, 87 remaining)', self.command('handoff status'))
         self.steer.assert_not_called()
 
+    def test_tool_footer_uses_the_same_shared_meter_as_handoff(self):
+        self.command('pirten off')
+        self.command('handoff config request 8 reserve-requests 4')
+        self.response(1)
+        self.route(1)
+        self.route(2, kind='collab_spawn')
+        self.route(3, kind='guardian')
+        self.route(4, status=499, err_type='agent_canceled')
+        result = self.event('PostToolUse')['hookSpecificOutput']['additionalContext']
+        self.assertIn('累计请求估算 3/4', result)
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.route(5)
+        warning = self.event('PostToolUse')['hookSpecificOutput']['additionalContext']
+        self.assertIn('已达交接触发点', warning)
+        self.assertNotIn('会话统计', warning)
+
     def test_review_in_flight_is_retired_when_budget_promotes_stop_to_handoff(self):
         self.command('handoff config request 2 reserve-requests 1')
         self.assertEqual(self.event('Stop', last_assistant_message='initial'), {})
