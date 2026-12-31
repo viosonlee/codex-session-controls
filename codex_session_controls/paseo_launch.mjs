@@ -33,8 +33,10 @@ try {
     if (request.probe) {
       outcome = 'ready'
     } else {
-      // From this point even an exception may mean creation committed.
+      // The daemon owns both steps once it admits this request. A slow
+      // provider can finish creating the agent after the hook exits.
       outcome = 'unknown'
+      let promptStarted = false
       const agent = await workspace.agents.create({
         config: {
           provider: 'codex/' + request.model,
@@ -43,16 +45,18 @@ try {
         },
         idempotencyKey: request.key,
         agentId: request.key,
+        ...(request.prompt ? { prompt: request.prompt, clientMessageId: request.key } : {}),
+        onEvent(event) {
+          if (event.phase === 'prompt_started' && event.agentId === request.key &&
+              event.workspaceId === workspace.id) promptStarted = true
+        },
         env: request.depth ? { CODEX_SESSION_CONTROLS_LAUNCH_DEPTH: String(request.depth) } : undefined,
         title: request.handoff ? 'Codex · 交接续办' : 'Codex · 新会话'
       })
       if (agent.id === request.key && agent.workspaceId === workspace.id) {
+        // Creation can complete even when the initial prompt failed.
         outcome = 'created'
-        if (request.prompt) {
-          outcome = 'delivery_unknown'
-          await agent.send(request.prompt)
-          outcome = 'sent'
-        }
+        if (request.prompt) outcome = promptStarted ? 'sent' : 'delivery_unknown'
       }
     }
   }

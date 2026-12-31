@@ -78,8 +78,11 @@ def launch(job: dict, source: dict, *, probe: bool = False) -> str:
     except (OSError, KeyError, TypeError, ValueError):
         return 'unavailable'
     try:
+        # Allow time to observe a cold provider's prompt_started receipt.
+        # A timeout only ends observation. Never submit a second launch.
         result = subprocess.run([node, str(ROOT / 'paseo_launch.mjs')], input=json.dumps(request).encode(),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, cwd=ROOT)
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=15 if probe else 45, cwd=ROOT)
     except FileNotFoundError:
         return 'unavailable'
     except (subprocess.TimeoutExpired, OSError):

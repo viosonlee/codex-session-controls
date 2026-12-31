@@ -54,7 +54,7 @@ python3 -m codex_session_controls.cli doctor
 - `:cs handoff auto-launch off` 关闭当前会话的自动启动，仍可手动发送 `:cs handoff launch`。`on` 允许任何模型在完成正式交接后自动启动。
 - `:cs launch mode auto` 优先使用本机 Paseo，创建前确认不可用时才用原生 Codex。也可选 `paseo` 或 `native`。在 `launch` 前加 `default` 设置新会话的默认方式。
 - Paseo 需要 Node.js、带 SDK 的本地 CLI 和可访问的用户套接字。原生方式有任务时后台运行 `codex exec`，用 `codex resume 线程ID` 接回。空白原生会话需要 tmux 或支持的桌面终端。
-- 用 `:cs launch status` 核对结果。若出现 `unknown`、`delivery_unknown` 或长期停在 `starting`，先检查目标客户端，避免重复执行。详见[启动与恢复](docs/handoff.md#start-a-new-session)。
+- Paseo 在创建请求中一并提交首条指令。服务端受理后，即使本地等待超时也能继续启动。用 `:cs launch status` 核对结果。`sent` 表示已确认首条指令开始执行。若出现 `unknown`、`delivery_unknown` 或长期停在 `starting`，先检查目标客户端，避免重复执行。详见[启动与恢复](docs/handoff.md#start-a-new-session)。
 
 ### 模型前缀、一次性提示和子代理限制
 

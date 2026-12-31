@@ -46,8 +46,10 @@ The default `:cs launch mode auto` uses these backends in order.
 1. Local Paseo needs Node.js and a Paseo CLI installation with
    `@getpaseo/client`, `ws`, a local owner socket and caller-selected agent IDs.
    The adapter checks the source thread, workspace, directory and daemon.
-   A new independent agent appears in that workspace. The client decides
-   which tab has focus. The target ID is a Paseo agent ID.
+   It submits the first prompt with the creation request. Once the daemon
+   accepts it, startup can finish even if the hook stops waiting. A new
+   independent agent appears in that workspace. The client decides which
+   tab has focus. The target ID is a Paseo agent ID.
 2. Native Codex runs a prompt in a detached `codex exec --json` process.
    Check `:cs launch status` for the Codex thread ID and use
    `codex resume THREAD_ID` after the run. Background turns cannot prompt
@@ -63,8 +65,10 @@ back to read-only. Select `:cs launch mode paseo` or `:cs launch mode native`
 to require one backend. Prefix the command with `default` after `:cs` to
 set the backend for future sessions.
 
-Check `:cs launch status` after a launch. `created` means a blank agent
-was created, `sent` means its first prompt was accepted. Native `queued`
+Check `:cs launch status` after a launch. For Paseo, `created` means a blank
+agent was created. `sent` means Paseo confirmed the first prompt started.
+If creation succeeds without that confirmation, the result is
+`delivery_unknown`. Native `queued`
 and `terminal_requested` only confirm the launch request. Native background
 work can progress to `running`, `completed` or `failed`. A blocked binding,
 an uncertain creation or an unconfirmed first message never causes a second

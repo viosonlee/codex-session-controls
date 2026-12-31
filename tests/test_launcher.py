@@ -1,4 +1,5 @@
 """Synthetic launch clients only. Never create or send to a real session."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -313,8 +314,10 @@ print(json.dumps({'type':'turn.completed'}))
                        env=env, check=True, timeout=10)
         self.assertIn('native | completed | target native-test', self.command('launch status'))
 
-    @unittest.skipUnless(shutil.which('node') and os.name == 'posix', 'local Node SDK bridge')
-    def test_sdk_bridge_with_synthetic_workspace(self):
+    @contextmanager
+    def synthetic_workspace(self):
+        if os.name != 'posix' or not shutil.which('node'):
+            self.skipTest('local Node SDK bridge')
         home = self.root
         agent = self.bind_paseo().stem
         (home / 'owner.sock').touch()
@@ -329,6 +332,13 @@ const fs = require('fs')
 const cwd = process.env.PASEO_HOME
 const workspace = {id:'ws', directory:cwd, refresh:async()=>{}, agents:{create:async options=>{
   fs.writeFileSync(cwd+'/request', JSON.stringify(options))
+  fs.appendFileSync(cwd+'/creates', options.agentId+'\\n')
+  if (options.prompt === 'disconnect') throw new Error('lost connection after submission')
+  if (options.prompt) {
+    options.onEvent({phase:'agent_ready', agentId:options.agentId, workspaceId:'ws'})
+    const id = options.prompt === 'no receipt' ? 'other' : options.agentId
+    options.onEvent({phase:'prompt_started', agentId:id, workspaceId:'ws'})
+  }
   return {id:options.agentId, workspaceId:'ws', send:async value=>fs.writeFileSync(cwd+'/sent',value)}
 }}}
 exports.createPaseoClient = () => ({
@@ -339,17 +349,53 @@ exports.createPaseoClient = () => ({
 """)
         with patch('codex_session_controls.paseo.launch', self.paseo_impl), patch.object(
                 Path, 'is_socket', return_value=True):
+            yield agent
+
+    def test_sdk_bridge_with_synthetic_workspace(self):
+        home = self.root
+        with self.synthetic_workspace() as agent:
             self.assertIn('ready', self.command('launch check'))
             self.assertFalse((home / 'request').exists())
             self.assertIn('created', self.command('new'))
+            blank = json.loads((home / 'request').read_text())
+            self.assertNotIn('prompt', blank)
+            self.assertNotIn('clientMessageId', blank)
             self.assertFalse((home / 'sent').exists())
             self.assertIn('sent', self.command('new hello'))
             options = json.loads((home / 'request').read_text())
             self.assertEqual(options['config'], dict(provider='codex/demo/model', thinkingOptionId='high'))
             self.assertNotIn('parent', options)
-            self.assertEqual((home / 'sent').read_text(), 'hello')
+            self.assertEqual(options['prompt'], 'hello')
+            self.assertEqual(options['agentId'], options['idempotencyKey'])
+            self.assertEqual(options['clientMessageId'], options['agentId'])
+            self.assertIn('delivery_unknown', self.command('new "no receipt"'))
+            self.assertIn('paseo | unknown', self.command('new disconnect'))
+            self.assertEqual(json.loads((home / 'request').read_text())['prompt'], 'disconnect')
+            self.assertFalse((home / 'sent').exists())
             self.native.assert_not_called()
             with patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('fake', 1)):
                 self.assertEqual(self.paseo_impl({'model': self.model}, {'source': agent}), 'unknown')
+
+    def test_token_cutoff_through_paseo_first_prompt(self):
+        with self.synthetic_workspace():
+            self.command('handoff auto-launch auto')
+            self.event('UserPromptSubmit', prompt='finish export')
+            info = dict(model_context_window=380000, last_token_usage=dict(total_tokens=238125))
+            self.log.write_text(json.dumps(dict(type='event_msg', payload=dict(type='token_count', info=info))) + '\n')
+            self.assertIn('238125 Token', self.event('PostToolUse')['hookSpecificOutput']['additionalContext'])
+            self.assertEqual(self.event('Stop', last_assistant_message='export checked')['decision'], 'block')
+            self.assertIn('trigger: token', self.command('handoff status'))
+            self.assertFalse((self.root / 'request').exists())
+            final = self.command('handoff show')
+            self.assertIn('paseo | sent', self.deliver(final)['systemMessage'])
+            options = json.loads((self.root / 'request').read_text())
+            self.assertTrue(options['prompt'].startswith('[cs handoff depth=1]'))
+            self.assertIn(final, options['prompt'])
+            self.assertEqual(options['env']['CODEX_SESSION_CONTROLS_LAUNCH_DEPTH'], '1')
+            self.assertEqual(self.deliver(final), {})
+            self.assertIn('already requested', self.command('handoff launch'))
+            self.assertEqual((self.root / 'creates').read_text().splitlines(), [options['agentId']])
+            self.assertFalse((self.root / 'sent').exists())
+            self.native.assert_not_called()
 
     paseo_impl = staticmethod(paseo.launch)

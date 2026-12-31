@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Paseo receives the first prompt with the creation request so a slow
+  startup can finish after the hook times out. Only a confirmed prompt
+  start is reported as `sent`.
 - Token usage reaching the handoff cutoff during tool use now prompts
   the model to wrap up. The next eligible Stop refreshes the recovery
   draft before requesting a formal handoff.
