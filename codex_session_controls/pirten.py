@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 import re
 import stat
-import subprocess
 import time
 
+from . import paseo
 from .pirten_rollout import ACTION_EVENTS, CHILD_REVIEW, REVIEW, Counts, StopSummary, observe, review_body
 from .state import (_atomic_write, codex_home, load_state, locked_file, matching_model_prefixes,
                     record_hook_failure, session_path, utc_now)
@@ -118,29 +118,9 @@ def _pending(root: Path, parent: str, turn: str, limit: int) -> tuple[Path, dict
     return waiting
 
 
-def _paseo(session_id: str, prompt: str) -> str | None:
-    agent = os.getenv('PASEO_AGENT_ID', '')
-    home = os.getenv('PASEO_HOME')
-    if not home or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', agent):
-        return None
-    paths = list((Path(home) / 'agents').glob(f'*/{agent}.json'))
-    if len(paths) != 1:
-        return None
-    data = json.loads(paths[0].read_text(encoding='utf-8'))
-    if (data.get('id') != agent or data.get('provider') != 'codex' or data.get('lastStatus') != 'running'
-            or (data.get('runtimeInfo') or {}).get('sessionId') != session_id
-            or (data.get('persistence') or {}).get('sessionId') != session_id):
-        return None
-    subprocess.run(['paseo', 'send', agent, '--home', home, '--behavior', 'steer', '--no-wait',
-                    '--prompt', prompt], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, check=True, timeout=6)
-    return 'paseo'
-
-
 def _steer(session_id: str, turn: str, prompt: str) -> str:
-    paseo = _paseo(session_id, prompt)
-    if paseo:
-        return paseo
+    if transport := paseo.steer(session_id, prompt):
+        return transport
     sock = codex_home() / 'app-server-control' / 'app-server-control.sock'
     if not sock.is_socket():
         return 'no_socket'

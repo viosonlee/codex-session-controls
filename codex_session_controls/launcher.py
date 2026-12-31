@@ -7,10 +7,9 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 from uuid import uuid4
 
-from . import launch_native
+from . import launch_native, paseo
 from .handoff import read_handoff
 from .memory import journal
 from .redaction import redact
@@ -20,7 +19,6 @@ from .transcript import find_rollout, launch_context, model_rollout
 DEFAULT_AUTO_DEPTH = 3
 MAX_AUTO_DEPTH = 10
 EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh')
-ROOT = Path(__file__).resolve().parent
 
 
 def _depth_limit(root: Path) -> int:
@@ -80,60 +78,6 @@ def status(state: SessionState, meta: dict, root: Path) -> str:
     return '\n'.join(lines)
 
 
-def _paseo_source(sid: str, cwd: Path) -> dict:
-    home = os.getenv('PASEO_HOME')
-    source = os.getenv('PASEO_AGENT_ID', '')
-    workspace = os.getenv('PASEO_WORKSPACE_ID')
-    if not home or not re.fullmatch('[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', source) or not workspace:
-        return {}
-    paths = list((Path(home) / 'agents').glob(f'*/{source}.json'))
-    if not paths:
-        return {}
-    if len(paths) != 1:
-        raise ValueError('ambiguous Paseo binding')
-    data = json.loads(paths[0].read_bytes())
-    runtime, config = data.get('runtimeInfo') or {}, data.get('config') or {}
-    if (data.get('id') != source or data.get('workspaceId') != workspace or data.get('provider') != 'codex'
-            or runtime.get('sessionId') != sid or (data.get('persistence') or {}).get('sessionId') != sid
-            or not data.get('cwd') or Path(data['cwd']).resolve() != cwd):
-        raise ValueError('Paseo session or workspace mismatch')
-    mode = runtime.get('modeId') or config.get('modeId')
-    return dict(source=source, workspace=workspace, session=sid,
-                model=runtime.get('model') or config.get('model'),
-                effort=runtime.get('thinkingOptionId') or config.get('thinkingOptionId'),
-                mode=mode)
-
-
-def _paseo(job: dict, source: dict, *, probe: bool = False) -> str:
-    cli, node = shutil.which('paseo'), shutil.which('node')
-    if not source or not cli or not node:
-        return 'unavailable'
-    if not probe and not job.get('model'):
-        return 'blocked'
-    try:
-        pid = json.loads((Path(os.environ['PASEO_HOME']) / 'paseo.pid').read_bytes())
-        socket = Path(pid['ownerEndpoint'])
-        if not socket.is_absolute() or not socket.is_socket():
-            return 'unavailable'
-        if socket.stat().st_uid != os.getuid():
-            return 'blocked'
-        request = dict(source, **job, probe=probe, cli=cli, socket=str(socket), server=pid['serverId'])
-    except (OSError, KeyError, TypeError, ValueError):
-        return 'unavailable'
-    try:
-        result = subprocess.run([node, str(ROOT / 'paseo_launch.mjs')], input=json.dumps(request).encode(),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, cwd=ROOT)
-    except FileNotFoundError:
-        return 'unavailable'
-    except (subprocess.TimeoutExpired, OSError):
-        return 'unknown'
-    if result.returncode == 0:
-        outcome = result.stdout.strip().decode('ascii', errors='replace')
-        if outcome in ('unavailable', 'blocked', 'ready', 'created', 'sent', 'delivery_unknown'):
-            return outcome
-    return 'unknown'
-
-
 def save_result(job: dict, backend: str, outcome: str, target: str | None = None) -> str:
     sid, root = job['sid'], Path(job['root'])
     with locked_file(session_path(sid, root)), journal(sid, root) as memory:
@@ -150,7 +94,7 @@ def save_result(job: dict, backend: str, outcome: str, target: str | None = None
 
 def _start(job: dict, source: dict) -> str:
     if job['backend'] != 'native':
-        outcome = _paseo(job, source)
+        outcome = paseo.launch(job, source)
         # No retry after a possibly accepted create, a policy denial or a failed send.
         if outcome != 'unavailable' or job['backend'] == 'paseo':
             target = job['key'] if outcome in ('created', 'sent', 'delivery_unknown') else None
@@ -196,7 +140,7 @@ def launch(sid: str, root: Path, *, cwd: Path | None, transcript_path: str | Non
             raise ValueError('launch workspace mismatch')
         path = model_rollout(meta, transcript_path) or find_rollout(sid)
         context = launch_context(memory, sid, path, turn_id) if path and Path(path).is_file() else {}
-        source = _paseo_source(sid, directory)
+        source = paseo.launch_source(sid, directory)
         current = model or source.get('model') or context.get('model') or meta.get('model')
         if current is not None and (not isinstance(current, str) or not current.isprintable()
                 or not current.strip() or current.startswith('-') or '[REDACTED]' in current or redact(current) != current):
@@ -221,7 +165,7 @@ def launch(sid: str, root: Path, *, cwd: Path | None, transcript_path: str | Non
             meta[slot] = dict(key=job['key'], token=token, backend=job['backend'], status='starting',
                               model=current, effort=effort, at=utc_now())
     if probe:
-        return (f"paseo: {_paseo(job, source, probe=True)}\nnative CLI: "
+        return (f"paseo: {paseo.launch(job, source, probe=True)}\nnative CLI: "
                 f"{'found' if shutil.which('codex') else 'missing'}\n"
                 f"model: {current or 'default'}\neffort: {effort or 'default'}")
     return _start(job, source)

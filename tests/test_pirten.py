@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from codex_session_controls import pirten
+from codex_session_controls import paseo, pirten
 from codex_session_controls.commands import execute_command
 from codex_session_controls.hook import dispatch
 from codex_session_controls.memory import journal
@@ -914,17 +914,27 @@ class PirtenTests(unittest.TestCase):
         self.assertEqual(self.log()['status'], 'passed')
         self.steer.assert_called_once()
 
-    @patch('codex_session_controls.pirten.subprocess.run')
+    @patch('codex_session_controls.paseo.subprocess.run')
     def test_paseo_binding(self, run):
         agent = '12345678-9abc-def0-1234-56789abcdef0'
         file = self.root / 'agents' / 'workspace' / (agent + '.json')
         file.parent.mkdir(parents=True)
-        file.write_text(json.dumps(dict(id=agent, provider='codex', lastStatus='running',
-                                       runtimeInfo=dict(sessionId='main'), persistence=dict(sessionId='main'))))
-        with patch.dict(os.environ, PASEO_HOME=str(self.root), PASEO_AGENT_ID=agent):
-            self.assertIsNone(pirten._paseo('different', pirten.REVIEW))
+        data = dict(id=agent, provider='codex', lastStatus='running',
+                    runtimeInfo=dict(sessionId='main'), persistence=dict(sessionId='main'))
+        with patch.dict(os.environ, PASEO_HOME=str(self.root), PASEO_AGENT_ID=agent, PASEO_WORKSPACE_ID=''):
+            for change in (dict(id='other'), dict(provider='other'), dict(lastStatus='stopped'),
+                           dict(runtimeInfo=dict(sessionId='other')), dict(persistence=dict(sessionId='other'))):
+                with self.subTest(change=change):
+                    file.write_text(json.dumps(dict(data, **change)))
+                    self.assertIsNone(paseo.steer('main', pirten.REVIEW))
+            file.write_text(json.dumps(data))
+            duplicate = file.parent.with_name('other') / file.name
+            duplicate.parent.mkdir()
+            duplicate.write_text(json.dumps(data))
+            self.assertIsNone(paseo.steer('main', pirten.REVIEW))
             run.assert_not_called()
-            self.assertEqual(pirten._paseo('main', pirten.REVIEW), 'paseo')
+            duplicate.unlink()
+            self.assertEqual(paseo.steer('main', pirten.REVIEW), 'paseo')
         self.assertIn('steer', run.call_args.args[0])
         self.assertIn('--no-wait', run.call_args.args[0])
 

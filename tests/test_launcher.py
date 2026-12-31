@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from codex_session_controls import launcher, launch_native
+from codex_session_controls import launch_native, launcher, paseo
 from codex_session_controls.commands import execute_command
 from codex_session_controls.handoff import handoff_path
 from codex_session_controls.hook import dispatch
@@ -28,7 +28,7 @@ class LaunchTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.model = 'demo/large'
         self.native = self.mock('codex_session_controls.launch_native.start', 'queued')
-        self.paseo = self.mock('codex_session_controls.launcher._paseo', 'sent')
+        self.paseo = self.mock('codex_session_controls.paseo.launch', 'sent')
         self.command('default handoff model-prefix demo')
 
     def mock(self, name, result):
@@ -59,6 +59,17 @@ class LaunchTests(unittest.TestCase):
         data = dict(model=self.model, effort='high', turn_id='turn', sandbox_policy={'type': 'workspace-write'})
         with self.log.open('a') as log:
             print(json.dumps(dict(type='turn_context', payload=dict(data, **overrides))), file=log)
+
+    def bind_paseo(self, **overrides):
+        agent = '11111111-2222-4333-8444-555555555555'
+        os.environ.update(PASEO_HOME=str(self.root), PASEO_AGENT_ID=agent, PASEO_WORKSPACE_ID='ws')
+        path = self.root / 'agents' / 'group' / (agent + '.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = dict(id=agent, provider='codex', cwd=str(self.root), workspaceId='ws',
+                    runtimeInfo=dict(model='demo/model', thinkingOptionId='high', sessionId='sid'),
+                    persistence=dict(sessionId='sid'))
+        path.write_text(json.dumps(dict(data, **overrides)))
+        return path
 
     def test_prefix_requires_explicit_launch_opt_in_and_defaults_are_isolated(self):
         self.event('SessionStart')
@@ -232,6 +243,27 @@ class LaunchTests(unittest.TestCase):
         self.assertIn('native | queued', self.command('new task'))
         self.paseo.assert_not_called()
 
+    def test_mismatched_paseo_binding_blocks_both_backends(self):
+        for change in (dict(id='other'), dict(provider='other'), dict(workspaceId='other'),
+                       dict(cwd=str(self.root.parent)), dict(runtimeInfo=dict(sessionId='other')),
+                       dict(persistence=dict(sessionId='other'))):
+            with self.subTest(change=change):
+                self.bind_paseo(**change)
+                with self.assertRaisesRegex(ValueError, 'Paseo session or workspace mismatch'):
+                    self.command('new task')
+                self.paseo.assert_not_called()
+                self.native.assert_not_called()
+
+    def test_ambiguous_paseo_binding_blocks_both_backends(self):
+        path = self.bind_paseo()
+        other = path.parent.with_name('other')
+        other.mkdir()
+        shutil.copy(path, other)
+        with self.assertRaisesRegex(ValueError, 'ambiguous Paseo binding'):
+            self.command('new task')
+        self.paseo.assert_not_called()
+        self.native.assert_not_called()
+
     def test_old_worker_cannot_replace_a_later_result(self):
         self.command('launch mode native')
         self.command('new first')
@@ -284,14 +316,7 @@ print(json.dumps({'type':'turn.completed'}))
     @unittest.skipUnless(shutil.which('node') and os.name == 'posix', 'local Node SDK bridge')
     def test_sdk_bridge_with_synthetic_workspace(self):
         home = self.root
-        agent = '11111111-2222-4333-8444-555555555555'
-        os.environ.update(PASEO_HOME=str(home), PASEO_AGENT_ID=agent, PASEO_WORKSPACE_ID='ws')
-        folder = home / 'agents' / 'group'
-        folder.mkdir(parents=True)
-        data = dict(id=agent, provider='codex', cwd=str(home), workspaceId='ws',
-                    runtimeInfo=dict(model='demo/model', thinkingOptionId='high', sessionId='sid'),
-                    persistence=dict(sessionId='sid'))
-        (folder / (agent + '.json')).write_text(json.dumps(data))
+        agent = self.bind_paseo().stem
         (home / 'owner.sock').touch()
         (home / 'paseo.pid').write_text(json.dumps(dict(ownerEndpoint=str(home / 'owner.sock'), serverId='server')))
         (home / 'paseo').touch(mode=0o700)
@@ -312,7 +337,7 @@ exports.createPaseoClient = () => ({
     address:{serverId:'server'},runtimeInfo:{provider:'codex',sessionId:'sid'}})}
 })
 """)
-        with patch('codex_session_controls.launcher._paseo', self.paseo_impl), patch.object(
+        with patch('codex_session_controls.paseo.launch', self.paseo_impl), patch.object(
                 Path, 'is_socket', return_value=True):
             self.assertIn('ready', self.command('launch check'))
             self.assertFalse((home / 'request').exists())
@@ -324,10 +349,7 @@ exports.createPaseoClient = () => ({
             self.assertNotIn('parent', options)
             self.assertEqual((home / 'sent').read_text(), 'hello')
             self.native.assert_not_called()
-            os.environ['PASEO_WORKSPACE_ID'] = 'other'
-            with self.assertRaises(ValueError):
-                self.command('new hello')
             with patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('fake', 1)):
                 self.assertEqual(self.paseo_impl({'model': self.model}, {'source': agent}), 'unknown')
 
-    paseo_impl = staticmethod(launcher._paseo)
+    paseo_impl = staticmethod(paseo.launch)
