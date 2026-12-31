@@ -37,7 +37,7 @@ python3 -m codex_session_controls.cli doctor
 
 `:cs` 命令成功被拦截时，无需发起模型请求。桌面应用和 IDE 能否使用这些命令，取决于当前会话是否执行本地 `UserPromptSubmit` Hook 并展示结果。项目尚未逐一实测这些客户端。若模型直接回答了命令，请先看[排障指南](docs/setup.md#troubleshooting)。
 
-**版本说明**　[0.4.0](CHANGELOG.md#040) 新增按模型名前缀自动开启交接、`handoff auto` 和请求次数预算。可通过 `:cs help` 核对当前支持的命令。
+[0.5.0 版](CHANGELOG.md#050) 新增压缩后的恢复清单、存储空间统计和清理预览。自动核对历史和自动清理默认关闭。
 
 ## 从一次任务开始
 

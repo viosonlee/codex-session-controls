@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.5.0
+
+### Upgrade
+
+Update your checkout or install the 0.5.0 wheel in the same environment.
+Upgrade all hooks and CLI installations sharing a data directory before
+using cleanup. Run `doctor` and check for `missing hooks: none`. On a new
+computer, follow the [installation guide](https://github.com/viosonlee/codex-session-controls/blob/v0.5.0/docs/setup.md).
+
+Automatic fidelity reviews and automatic cleanup both start off.
+
+### Changes
+
 - Added opt-in, session-local fidelity reviews after compaction. Use
   `:cs fidelity on` for automatic reviews or `:cs fidelity recover` before a
   normal prompt for a one-time review. The checklist links available task
@@ -10,13 +23,12 @@
   missing details immediately without queuing another review.
 - Added directory-wide storage reports, cleanup previews, per-session
   protection, SQLite optimization and optional cleanup after `SessionEnd`.
-  Automatic cleanup starts off. Review `:cs storage clean --dry-run` before
-  applying the [retention policy](docs/commands.md#storage-and-retention).
+  Review `:cs storage clean --dry-run` before applying the
+  [retention policy](https://github.com/viosonlee/codex-session-controls/blob/v0.5.0/docs/commands.md#storage-and-retention).
   The session storage skill can explain affected sessions and settings.
 - Retained manual, pre-compaction and handoff checkpoints during trimming.
   Expired sessions keep their settings and a retirement marker to prevent
-  old references from pointing at unrelated new evidence. Upgrade all hooks
-  and CLI installations together before using cleanup.
+  old references from pointing at unrelated new evidence.
 
 ## 0.4.0
 

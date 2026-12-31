@@ -41,12 +41,13 @@ the next hook invocation.
 ## Install from a wheel
 
 Use this alternative if you already have a release wheel. For example, with
-the 0.4.0 wheel in the current directory on a POSIX system, run the following
+the [0.5.0 wheel](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.5.0)
+in the current directory on a POSIX system, run the following
 in a directory **outside the source checkout**.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install ./codex_session_controls-0.4.0-py3-none-any.whl
+.venv/bin/python -m pip install ./codex_session_controls-0.5.0-py3-none-any.whl
 .venv/bin/codex-session-controls install
 .venv/bin/codex-session-controls doctor
 ```
@@ -142,6 +143,10 @@ For a Git checkout, `:cs update --check` fetches the tracked branch from
 HEAD, another upstream remote or local-only commits. With no upstream it
 uses the same branch name on `origin`. For a wheel, upgrade in the same
 environment using your package manager.
+
+Before using the [cleanup commands](commands.md#storage-and-retention),
+upgrade every hook and CLI that shares the same data directory to 0.5.0
+or later. Older versions do not recognize the markers for expired sessions.
 
 When upgrading from 0.1 or the four-hook version, rerun `install` with the
 same interpreter and review the handlers. The installer recognizes the former

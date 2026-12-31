@@ -63,8 +63,9 @@ model: demo-large
 automatic match: no
 ```
 
-**Version note.** [Version 0.4.0](CHANGELOG.md#040) adds model-based handoff
-and an estimated request budget. Check `:cs help` for the installed command set.
+[Version 0.5.0](CHANGELOG.md#050) adds recovery checklists after compaction
+and tools to inspect and clean up local storage. Automatic reviews and
+automatic cleanup both start off.
 
 ## Defaults and controls
 
