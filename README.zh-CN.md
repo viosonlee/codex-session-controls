@@ -41,7 +41,13 @@ python3 -m codex_session_controls.cli doctor
 
 `:cs` 命令成功被拦截时，无需发起模型请求。桌面应用和 IDE 能否使用这些命令，取决于当前会话是否执行本地 `UserPromptSubmit` Hook 并展示结果。项目尚未逐一实测这些客户端。若模型直接回答了命令，请先看[排障指南](docs/setup.md#troubleshooting)。
 
-[0.6.1 版](CHANGELOG.md#061) 通过现有 Stop Hook 在回复下方显示会话统计。从 [0.6.0](CHANGELOG.md#060) 之前的版本升级时，请核对已有的模型前缀，重新运行安装命令，并在 `/hooks` 审核新增的 Hook。
+### 升级到 0.7.0
+
+[下载正式版](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.7.0) · [更新说明](CHANGELOG.md#070) · [安装和校验](docs/setup.md#upgrade-to-070)
+
+1. 源码安装请在原目录执行 `git pull --ff-only`，然后用原解释器重新执行上方的 `install` 和 `doctor`。使用 wheel 的用户请在原虚拟环境升级，并运行 `codex-session-controls install` 和 `codex-session-controls doctor`。
+2. 在 Codex 中用 `/hooks` 审核新增的 `PostModelRequest`。它让一次性提醒可以在首次进度更新后送达。升级前版本低于 0.6.0 时也请检查 `PreToolUse` 和 `SubagentStop`。
+3. 分别发送 `:cs handoff status` 和 `:cs default`，核对当前会话与新会话的设置。已有尝试次数保持不变。新版内置上限为 3 次，包含首次请求。自动启动默认关闭。
 
 ### 手动启动和自动接续
 
@@ -55,6 +61,19 @@ python3 -m codex_session_controls.cli doctor
 - `:cs launch mode auto` 优先使用本机 Paseo，创建前确认不可用时才用原生 Codex。也可选 `paseo` 或 `native`。在 `launch` 前加 `default` 设置新会话的默认方式。
 - Paseo 需要 Node.js、带 SDK 的本地 CLI 和可访问的用户套接字。原生方式有任务时后台运行 `codex exec`，用 `codex resume 线程ID` 接回。空白原生会话需要 tmux 或支持的桌面终端。
 - Paseo 在创建请求中一并提交首条指令。服务端受理后，即使本地等待超时也能继续启动。用 `:cs launch status` 核对结果。`sent` 表示已确认首条指令开始执行。若出现 `unknown`、`delivery_unknown` 或长期停在 `starting`，先检查目标客户端，避免重复执行。详见[启动与恢复](docs/handoff.md#start-a-new-session)。
+
+#### 确认交接进行到哪一步
+
+先在原会话分别发送 `:cs handoff status` 和 `:cs launch status`。用 `:cs launch check` 可以检查当前环境，检查本身不会创建会话。
+
+| 看到的结果 | 下一步 |
+| --- | --- |
+| `idle` 且 `pending tokens` 有数值 | 已达到触发点。工具完成后会提示模型收尾，等回复结束时的 `Stop` 请求正式稿。若请求已中断，查看草稿路径和 `:cs handoff show`。 |
+| `requested` 或 `manual_required` | 查看尝试次数及错误原因。前者在等正式稿，后者需要人工恢复。复制前用 `:cs handoff show` 核对完整内容。 |
+| `delivered` 但没有本次启动记录 | 正式稿已保存。检查自动启动、模型前缀和接续次数。确认尚未启动后，可用 `:cs handoff launch` 手动接续。 |
+| 已建会话但首条消息不明确 | 按目标或请求 ID 核对 Paseo 中的首条消息及任务进度。若已有任务在跑，避免重复发送。 |
+
+连续自动接续时，请同时核对[当前会话和新会话的前缀与启动设置](docs/handoff.md#enable-automatic-continuation)。新会话使用自己的默认设置。
 
 ### 模型前缀、一次性提示和子代理限制
 

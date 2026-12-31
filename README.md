@@ -44,6 +44,18 @@ python3 -m codex_session_controls.cli doctor
 If Codex treats the command as a regular prompt, check [client compatibility and troubleshooting](docs/setup.md#troubleshooting).
 The [terminal commands](docs/setup.md#terminal-access) also work without prompt interception.
 
+### Upgrading to 0.7.0
+
+[Download the release](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.7.0)
+or update your checkout. Rerun `install` and `doctor` with the same interpreter.
+Review the new `PostModelRequest` handler in `/hooks`. It lets the one-time
+reminder follow a progress update. See the [upgrade steps](docs/setup.md#upgrade-to-070)
+and [release notes](CHANGELOG.md#070).
+
+Automatic launch starts **off**. Saved attempt limits stay in effect. Check
+`:cs handoff status` for this session and `:cs default` for new sessions.
+The built-in limit is three attempts including the initial request.
+
 ### Start a new session
 
 Use `:cs new` for an empty session. Adding a task sends the first message.
@@ -51,11 +63,19 @@ Launches use the same directory and inherit the model and reasoning effort
 when available. The default backend tries local Paseo first and falls back
 to native Codex only when Paseo is unavailable before creation.
 
-Automatic launch starts off. After setting a model prefix, send
-`:cs handoff auto-launch auto` to continue on matching models after a verified
-handoff. Use `:cs default handoff auto-launch auto` for future sessions.
-Switch either setting to `off` to keep launches manual. Sending a task or
-handoff may incur model charges. See [launch and recovery](docs/handoff.md#start-a-new-session).
+Run `:cs launch check` to check local clients without sending anything.
+Use `:cs handoff show` to review a completed handoff and `:cs handoff launch`
+to send it once. Sending a task or handoff can incur model charges.
+
+To continue automatically on matching models, configure a model prefix and
+send `:cs handoff auto-launch auto`. For a chain of sessions, configure both
+the prefix and the launch rule in the defaults for new sessions as well.
+The default chain limit is three. See the [step-by-step guide](docs/handoff.md#enable-automatic-continuation).
+
+During long turns, the first tool completion that detects a token or request
+limit asks the model to wrap up. A formal handoff still requires a reply
+boundary. If the client stops early or a new session appears empty, follow
+the [recovery checks](docs/handoff.md#diagnose-a-stalled-handoff).
 
 ### Model prefixes, one reminder and subagent blocking
 
@@ -111,11 +131,6 @@ model prefix: unset
 model: demo-large
 automatic match: no
 ```
-
-[Version 0.6.1](CHANGELOG.md#061) adds end-of-reply counts to the existing
-Stop hook. If you are upgrading from before [0.6.0](CHANGELOG.md#060),
-review the shared model prefixes and the new handlers in `/hooks`.
-Fresh installs include no local settings.
 
 ## Defaults and controls
 

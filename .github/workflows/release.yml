@@ -1,8 +1,8 @@
-name: Publish Codex Session Controls 0.6.1
+name: Publish Codex Session Controls 0.7.0
 
 on:
   push:
-    tags: ['v0.6.1']
+    tags: ['v0.7.0']
 
 permissions:
   contents: write
@@ -37,11 +37,14 @@ jobs:
           python - <<'PYTHON'
           from pathlib import Path
           import tarfile, zipfile
-          private = {'defaults.json', 'magpie.json', 'hooks.json', 'config.toml', 'storage.json',
+          private = {'defaults.json', 'magpie.json', 'hooks.json', 'config.toml', 'storage.json', 'launch.json',
                      '.codex', '.paseo', 'sessions', 'session-controls', 'handoffs', 'diagnostics',
                      'pirten', 'pirten.off', 'HANDOFF.md', 'SESSION_HANDOFF.md', '.env'}
           with tarfile.open(next(Path('dist').glob('*.tar.gz'))) as source, \
                   zipfile.ZipFile(next(Path('dist').glob('*.whl'))) as wheel:
+              bridge = 'codex_session_controls/paseo_launch.mjs'
+              if bridge not in wheel.namelist() or not any(n.endswith('/' + bridge) for n in source.getnames()):
+                  raise SystemExit('Missing Paseo launch bridge')
               for name in source.getnames() + wheel.namelist():
                   path = Path(name)
                   if private.intersection(path.parts) or path.suffix in {'.sqlite3', '.jsonl'}:

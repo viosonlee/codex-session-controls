@@ -1,6 +1,6 @@
 [project]
 name = "codex-session-controls"
-version = "0.6.1"
+version = "0.7.0"
 description = "Per-session controls for Codex via hooks"
 requires-python = ">=3.10"
 readme = "README.md"

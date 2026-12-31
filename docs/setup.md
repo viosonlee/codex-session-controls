@@ -41,13 +41,13 @@ the next hook invocation.
 ## Install from a wheel
 
 Use this alternative if you already have a release wheel. For example, with
-the [0.6.1 wheel](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.6.1)
+the [0.7.0 wheel](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.7.0)
 in the current directory on a POSIX system, run the following
 in a directory **outside the source checkout**.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install ./codex_session_controls-0.6.1-py3-none-any.whl
+.venv/bin/python -m pip install ./codex_session_controls-0.7.0-py3-none-any.whl
 .venv/bin/codex-session-controls install
 .venv/bin/codex-session-controls doctor
 ```
@@ -56,6 +56,43 @@ Keep the environment available. Run `.venv/bin/codex-session-controls` in
 place of `python3 -m codex_session_controls.cli` in the examples. A release
 wheel includes the features in that release. See the [changelog](../CHANGELOG.md)
 before trying a command from the development branch.
+
+## Upgrade to 0.7.0
+
+Use the same checkout or virtual environment that owns the handlers in
+`/hooks`. This keeps the registered paths valid. For a Git installation,
+run these commands from the checkout on your tracked branch.
+
+```sh
+git pull --ff-only
+python3 -m codex_session_controls.cli --version
+python3 -m codex_session_controls.cli install
+python3 -m codex_session_controls.cli doctor
+```
+
+For a wheel installation, download the [wheel and SHA256SUMS](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.7.0).
+Run the following from the download directory with the existing environment
+activated. The first command checks the wheel against the published digest
+on Linux. Continue only if it reports `OK`.
+
+```sh
+grep -F '  codex_session_controls-0.7.0-py3-none-any.whl' SHA256SUMS | sha256sum -c -
+python -m pip install --upgrade ./codex_session_controls-0.7.0-py3-none-any.whl
+codex-session-controls --version
+codex-session-controls install
+codex-session-controls doctor
+```
+
+Confirm the CLI reports `codex-session-controls 0.7.0` and the diagnostic
+output includes `missing hooks: none`. Review `PostModelRequest` in `/hooks`
+for the earlier reminder. When upgrading from before 0.6.0, also check
+`PreToolUse` and `SubagentStop`.
+
+In Codex, send `:cs handoff status` and `:cs default` separately. Saved
+attempt limits, including a limit of one, still apply. New installations
+allow three attempts. Automatic launch starts off. Use `:cs launch check`
+to inspect local clients without starting a task. See the
+[continuation guide](handoff.md#enable-automatic-continuation) before opting in.
 
 ## Verify the installation
 
@@ -275,5 +312,7 @@ Uninstall leaves the [session files](../SECURITY.md#local-files) in place.
 | `handoff auto` is unknown | Check `:cs help`, the installed checkout or wheel, and the path listed in `/hooks`. The 0.3.0 wheel predates this command. |
 | Usage shows `unknown` | The rollout may be missing, delayed or lack usage records. Inspect `transcript` in `:cs doctor`. Unknown usage is not a zero balance. |
 | A matching model stays off | Check `model prefix`, `handoff mode`, `config error` and pending work in `:cs handoff status`. The prefix list starts empty. Changing defaults affects new sessions only. See [automatic mode](handoff.md#automatic-mode). |
+| A session crossed the token cutoff but kept working | Check `pending tokens`, `last hook` and the recovery draft. A formal handoff needs an eligible Stop. See [recovery checks](handoff.md#diagnose-a-stalled-handoff). |
+| A new session looks empty | Check `:cs launch status` in the source and inspect the target before sending anything. A timed-out launch may still start. |
 | History has no events | Check `:cs history stats`, recording mode, the rollout and `CODEX_SESSION_CONTROLS_HISTORY`. Manual queries read the existing index. |
 | A hook failed | Check the event name, time and error category in `:cs doctor`. Reproduce with synthetic data before [reporting a problem](../CONTRIBUTING.md). |

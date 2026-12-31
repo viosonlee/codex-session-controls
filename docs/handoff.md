@@ -26,6 +26,41 @@ Send `:cs launch check` to inspect availability without sending a task.
 rechecks the file and sends only the masked final with a continuation
 instruction. Drafts, evidence JSON and fallback previews stay local.
 
+### Enable automatic continuation
+
+First send `:cs launch check` and `:cs handoff status` separately. Check the
+model name and existing prefixes. The following example enables handoff and
+automatic launch for a model such as `demo-large` in the current session.
+Replace `demo-` with your own prefix. Setting a list replaces the old list
+and also affects [reminders and delegation](setup.md#pirten-reviews).
+Send one line at a time.
+
+```text
+:cs handoff config model-prefix demo-
+:cs handoff auto
+:cs handoff auto-launch auto
+:cs handoff status
+```
+
+Look for `handoff: on`, `automatic match: yes` and
+`auto-launch: auto (effective: on)`. The handoff triggers at the first
+[usage cutoff](#budgets). Once the final passes validation, the new
+session receives the continuation instruction and the masked text.
+Sending a prompt can incur charges. Both sessions share the working
+directory, so avoid continuing the same edits in the source.
+
+For subsequent sessions to continue the chain, give new sessions both rules.
+These defaults apply to **all future sessions** sharing this data directory.
+
+```text
+:cs default handoff model-prefix demo-
+:cs default handoff auto-launch auto
+:cs default
+```
+
+Use `:cs handoff auto-launch off` here or `:cs default handoff auto-launch off`
+for future sessions to keep handoff summaries and stop automatic launches.
+
 The built-in automatic launch setting is `off`, including on upgrade.
 `:cs handoff auto-launch auto` uses the same case-sensitive model prefix
 list as automatic handoff. `on` accepts any model. Both apply when a new
@@ -41,13 +76,15 @@ A missing or invalid setting uses the default. Check the current count
 and limit with `:cs launch status`. At the limit, review the next handoff
 and use `:cs handoff launch` to continue manually.
 
+### Choose a backend
+
 The default `:cs launch mode auto` uses these backends in order.
 
 1. Local Paseo needs Node.js and a Paseo CLI installation with
    `@getpaseo/client`, `ws`, a local owner socket and caller-selected agent IDs.
    The adapter checks the source thread, workspace, directory and daemon.
    It submits the first prompt with the creation request. Once the daemon
-   accepts it, startup can finish even if the hook stops waiting. A new
+   accepts it, startup can finish even if the local 45-second wait expires. A new
    independent agent appears in that workspace. The client decides which
    tab has focus. The target ID is a Paseo agent ID.
 2. Native Codex runs a prompt in a detached `codex exec --json` process.
@@ -76,6 +113,21 @@ backend to run. If you see `unknown`, `delivery_unknown` or a stuck `starting`,
 check the target and request IDs before doing more work. Repeating
 `:cs handoff launch` returns the recorded result for that delivery unless
 creation was ruled out. You can still recover the text with `:cs handoff show`.
+
+## Diagnose a stalled handoff
+
+Run `:cs handoff status` in the source session, then `:cs launch status`.
+The first tells you whether a final was saved. The second reports the
+most recent launch and its target or request ID. Check that it belongs to
+the current handoff before acting.
+
+| Observation | What to do |
+| --- | --- |
+| `idle` with a value for `pending tokens` | The hook saw the cutoff. Check `last hook`. A tool completion can ask the model to wrap up, but an interrupted request may never reach Stop. Check `draft` and review `:cs handoff show` if work has stopped. |
+| `requested` or `manual_required` | Inspect `attempts`, `max attempts` and the retry reason or error. Let a pending attempt finish. For manual recovery, review the text from `:cs handoff show` before copying it. |
+| `delivered` without a launch for this handoff | Check the effective automatic launch switch, the model prefix and the depth limit. If the task still needs a new session and none started, send `:cs handoff launch` once. |
+| Paseo shows an empty session | `created` is expected for a blank `:cs new`. For a prompted launch, check the target for its first message or progress. With `unknown`, `delivery_unknown` or `starting`, wait and verify the target before manually sending anything. |
+| The chain stops after one session | Check `:cs handoff status` in the receiving session. Its model must match its own rules in automatic mode. Check the defaults and the depth limit. |
 
 ## Read the state
 

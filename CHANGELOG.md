@@ -2,33 +2,50 @@
 
 ## Unreleased
 
-- Paseo receives the first prompt with the creation request so a slow
+## 0.7.0
+
+Codex Session Controls can now open a new session and send a verified
+handoff to it. Automatic launch is opt-in. Existing handoff settings and
+history access stay in place.
+
+### Upgrade
+
+Update your Git checkout or install the attached wheel in the same Python
+environment. Rerun `install` and `doctor`, then review `PostModelRequest`
+in `/hooks`. Check the [upgrade guide](https://github.com/viosonlee/codex-session-controls/blob/v0.7.0/docs/setup.md#upgrade-to-070)
+or [中文升级说明](https://github.com/viosonlee/codex-session-controls/blob/v0.7.0/README.zh-CN.md#升级到-070).
+
+### Starting and continuing sessions
+
+- Check local clients with `:cs launch check`. Use `:cs new` for an empty
+  session or `:cs new Check the latest build` to send a task. Launches reuse
+  the working directory, model and reasoning effort when available.
+- Review a completed handoff with `:cs handoff show` and send it with
+  `:cs handoff launch`. For [automatic continuation](https://github.com/viosonlee/codex-session-controls/blob/v0.7.0/docs/handoff.md#enable-automatic-continuation),
+  configure a prefix and opt in. The default limit is three consecutive
+  automatic launches. Sending a prompt can incur model charges.
+- Paseo receives the first prompt in the creation request, so a slow
   startup can finish after the hook times out. Only a confirmed prompt
-  start is reported as `sent`.
-- Token usage reaching the handoff cutoff during tool use now prompts
-  the model to wrap up. The next eligible Stop refreshes the recovery
-  draft before requesting a formal handoff.
-- Stop fills the Recall section from the frozen handoff before validation
-  and launch. Use `:cs handoff show` for the complete text. Status identifies
-  failed Recall checks. The built-in attempt limit is now three, including
-  the first request. Saved limits remain in effect. Use
-  `:cs default handoff attempts 3` to update the limit for future sessions.
-- The one-time input reminder can now follow the first progress update or
-  tool call. Rerun `install` and review `PostModelRequest` in `/hooks`.
-  `PostToolUse` and `Stop` also check for a reminder.
-- With handoff monitoring enabled, ordinary replies show the [current turn
-  and previous reply's counts](docs/handoff.md#end-of-reply-counts).
-  Tool completions refresh the cumulative request estimate so long turns
-  can show their progress toward the cutoff. Stop reports the remaining
-  request budget after the reply finishes.
-  Use `:cs handoff counts hook` for the previous notification-only behavior.
-- Added independent blank and prompted sessions, manual launch of a verified
-  handoff and opt-in automatic continuation using the handoff model prefixes.
-  Launches inherit the current model and reasoning effort when available.
-- Added local Paseo and native Codex backends, duplicate delivery protection,
-  a configurable local limit (three automatic continuations by default)
-  and launch diagnostics. See the
-  [launch guide](docs/handoff.md#start-a-new-session).
+  start is reported as `sent`. Native Codex is available as a fallback
+  when Paseo is unavailable before creation. Check `:cs launch status`
+  before retrying any uncertain result.
+
+### Handoff and usage
+
+- When a tool finishes after the token or request cutoff, the hook asks
+  the model to wrap up and tries to save a draft. The next eligible Stop
+  refreshes the draft and requests a formal handoff. If work stops early,
+  follow the [recovery checks](https://github.com/viosonlee/codex-session-controls/blob/v0.7.0/docs/handoff.md#diagnose-a-stalled-handoff).
+- The hook fills the Recall section from the saved evidence before validation
+  and launch. Use `:cs handoff show` for the complete text. Status explains
+  failed checks. The built-in limit is three attempts including the first.
+  Saved limits still apply. Use `:cs default handoff attempts 3` to change
+  the limit for future sessions.
+- With handoff monitoring on, ordinary replies can show the current turn,
+  previous message counts and an estimated request total refreshed after
+  tool calls. Use `:cs handoff counts hook` for Stop notifications alone.
+- The one-time input reminder can follow the first progress update or tool
+  call. `PostToolUse` and `Stop` also check for a reminder.
 
 ## 0.6.1
 
