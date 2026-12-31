@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import sys
 
@@ -34,6 +35,12 @@ def dispatch(event: dict) -> dict:
         return {}
     prompt = str(event.get('prompt') or '') if name == 'UserPromptSubmit' else ''
     args = parse_command(prompt)
+    if args and (new := re.fullmatch(r'new\s+(.+)', args, re.I | re.S)):
+        # The composer contains plain text, including quotes, code and newlines.
+        task = new[1]
+        if _history_consent(task):
+            return {'decision': 'block', 'reason': '[cs] change history access in the target session'}
+        args = shlex.join(['new', task])
     consent = _history_consent(prompt) if prompt and args is None else None
     if consent:
         action, source = consent
@@ -46,6 +53,7 @@ def dispatch(event: dict) -> dict:
             return handle(dict(event, session_id=sid), session_controls_home())
         message = execute_command(sid, args, session_controls_home(), cwd=Path(event.get('cwd') or Path.cwd()),
                                   transcript_path=event.get('transcript_path'), model=event.get('model'),
+                                  effort=event.get('effort') or event.get('reasoning_effort'),
                                   turn_id=event.get('turn_id') or '')
         if consent:
             if action == 'grant':

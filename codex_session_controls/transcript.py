@@ -301,6 +301,27 @@ def model_rollout(meta: dict, path: str | Path | None) -> str | Path | None:
     return path or (cursor.get('path') if isinstance(cursor, dict) else None) or meta.get('cursor', {}).get('path')
 
 
+def launch_context(memory: Memory, session_id: str, path: str | Path | None, turn_id: str) -> dict:
+    """Read the last local model/effort pair only when launching, without advancing cursors."""
+    context = {}
+    if path:
+        inherited = False
+        with Path(path).open('rb') as stream:
+            for record in _entries(stream, {'offset': 0}, session_id, model_only=True,
+                                   retired=memory.meta.get('retirement')):
+                entry = record.entry
+                payload = entry['payload']
+                if entry.get('type') == 'session_meta':
+                    inherited = bool(payload.get('forked_from_id') or payload.get('id', session_id) != session_id)
+                    source = payload.get('source')
+                    if payload.get('id') == session_id and isinstance(source, dict) and 'subagent' in source:
+                        raise ValueError('cannot launch from a subagent')
+                elif entry.get('type') == 'turn_context' and _local_context(
+                        memory, session_id, entry, inherited, turn_id):
+                    context = {key: payload.get(key) for key in ('model', 'effort', 'sandbox_policy')}
+    return context
+
+
 def handoff_model(memory: Memory, session_id: str, path: str | Path | None,
                   model: object, turn_id: str = '', *, prefixes: list[str]) -> tuple[str, list[str]] | None:
     """Prefer the live model. Only newer, local turn contexts may supersede it."""
@@ -557,6 +578,12 @@ def sync_usage(memory: Memory, path: str | Path | None, handoff: HandoffPolicy |
         return
 
 
+def is_review_reply(meta: dict, turn: str) -> bool:
+    """An in-progress reminder leaves the first task reply eligible for recall and handoff."""
+    turns = meta.get('pirten_review_turns', {})
+    return turn in turns and 'early_review' not in turns[turn].values()
+
+
 def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bool = False,
          handoff: HandoffPolicy | None = None, meter_reviews: bool = False) -> None:
     if not path or not Path(path).is_file():
@@ -607,7 +634,7 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
                 sha256(body.encode()).hexdigest() in review_hashes or body.lstrip().startswith('<hook_prompt'))
             if role == 'user' and not review_input:
                 review_turns.pop(turn, None)
-            label = 'pirten_review' if review_input or role == 'assistant' and turn in review_turns else ''
+            label = 'pirten_review' if review_input or role == 'assistant' and is_review_reply(memory.meta, turn) else ''
             legacy_body = None
             if (role == 'assistant' and payload['type'] == 'message'
                     and len(payload['content']) > 1 and memory.meta['legacy_message_boundary']):

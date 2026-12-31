@@ -409,7 +409,7 @@ class Memory:
                 self.snapshot('context', policy.keep_replies)
             self.meta['above'] = above
 
-    def turn_stats(self) -> tuple[int, str]:
+    def turn_stats(self, *, exclude_turn: str | None = None) -> tuple[int, str]:
         """Return completed assistant turns and a quality marker.
 
         A turn_id is the stable unit across transcript, retries and multiple
@@ -424,7 +424,8 @@ class Memory:
         aborted_set = set(aborted) if isinstance(aborted, list) else set()
         tracked = {row['turn_id'] for row in self.db.execute("SELECT turn_id FROM completed_turns")}
         tracked.update(row['turn_id'] for row in exact_rows)
-        exact = sum(1 for turn in tracked if turn not in aborted_set)
+        # A steer can arrive after an answer in the same, still open turn.
+        exact = sum(1 for turn in tracked if turn != exclude_turn and turn not in aborted_set)
         legacy_count = self.db.execute("""SELECT count(*) FROM messages
             WHERE role='assistant' AND body IS NOT NULL AND replaced_by IS NULL
             AND (turn_id IS NULL OR turn_id = '')""").fetchone()[0]

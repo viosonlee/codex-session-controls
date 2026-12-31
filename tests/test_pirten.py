@@ -1,4 +1,4 @@
-"""Synthetic rollouts and isolated transports for the two review hooks."""
+"""Synthetic rollouts and isolated transports for input reminders and child follow-ups."""
 import json
 from hashlib import sha256
 import os
@@ -84,6 +84,125 @@ class PirtenTests(unittest.TestCase):
     def pre_tool(self, tool='spawn_agent', **kwargs):
         return dispatch({**self.event, 'hook_event_name': 'PreToolUse', 'tool_name': tool,
                          'tool_input': {'model': 'other/child'}, **kwargs})
+
+    def first_input(self):
+        self.parent.write_text('')
+        self.write(self.parent, 'session_meta', id='main')
+        self.write(self.parent, 'event_msg', type='task_started', turn_id='t')
+        self.write(self.parent, 'turn_context', turn_id='t', model='demo/test')
+        dispatch(dict(self.event, hook_event_name='UserPromptSubmit', prompt='original task'))
+        self.message('user', 'original task')
+        self.complete('UserMessage', id='first')
+
+    def after_request(self, **kwargs):
+        return dispatch({**self.event, 'hook_event_name': 'PostModelRequest', 'thread_id': 'main',
+                         'status': 'completed', 'kind': 'sampling', **kwargs})
+
+    def test_progress_triggers_once_and_keeps_first_task_answer(self):
+        self.first_input()
+        self.complete('Reasoning')
+        self.complete('AgentMessage', phase='analysis')
+        self.assertEqual(self.after_request(), {})
+        self.steer.assert_not_called()
+        self.complete('AgentMessage', phase='commentary', id='progress')
+        self.assertEqual(self.after_request(), {})
+        self.steer.assert_called_once_with('main', 't', pirten.REVIEW)
+        self.assertEqual(self.log()['attempts'][0]['final_answers'], 0)
+        self.assertNotIn('last_summary', self.log())
+        self.assertEqual(self.after_request(), {})
+        self.assertEqual(dispatch(dict(self.event, hook_event_name='PostToolUse')), {})
+        dispatch(dict(self.event, hook_event_name='UserPromptSubmit', prompt=pirten.REVIEW))
+        self.message('user', pirten.REVIEW)
+        self.complete('UserMessage', id='reminder')
+        self.message('assistant', 'original task done', phase='final_answer')
+        self.complete('AgentMessage', phase='final_answer', id='answer')
+        self.assert_summary(dispatch(dict(self.event, last_assistant_message='original task done')),
+                            2, 1, 1, reminder=True)
+        self.steer.assert_called_once()
+        with journal('main', self.root) as memory:
+            material = memory.handoff_material(None, load_state('main', self.root), self.root, self.root)
+            self.assertEqual(material['latest_request']['text'], 'original task')
+            self.assertEqual(material['progress']['text'], 'original task done')
+            self.assertNotIn(pirten.REVIEW, [m['text'] for m in material['recent_messages']])
+            self.assertEqual(memory.turn_stats(), (1, 'exact'))
+
+    def test_tool_hook_can_precede_rollout_and_does_not_count_as_a_reply(self):
+        self.first_input()
+        execute_command('main', 'handoff off', self.root)
+        event = dict(self.event, hook_event_name='PostToolUse', tool_name='exec', model=None)
+        self.assertEqual(dispatch(event), {})
+        self.steer.assert_called_once_with('main', 't', pirten.REVIEW)
+        self.assertEqual((self.log()['assistants'], self.log()['final_answers']), (0, 0))
+        with journal('main', self.root) as memory:
+            self.assertEqual(memory.turn_stats(), (0, 'exact'))
+        self.assertEqual(dispatch(event), {})
+        self.complete('AgentMessage', phase='final_answer')
+        self.assertEqual(dispatch(self.event), {})
+        self.steer.assert_called_once()
+
+    def test_tool_request_triggers_before_result_and_ignores_invalid_callbacks(self):
+        self.first_input()
+        self.write(self.parent, 'response_item', type='custom_tool_call', call_id='call')
+        for fields in (dict(thread_id='foreign'), dict(agent_id='child'), dict(turn_id='late'),
+                       dict(status='cancelled'), dict(status='failed'), dict(kind='foreground_compaction'),
+                       dict(model='other')):
+            self.assertEqual(self.after_request(**fields), {})
+        self.steer.assert_not_called()
+        self.assertEqual(self.after_request(), {})
+        self.steer.assert_called_once_with('main', 't', pirten.REVIEW)
+        self.assertEqual(self.log()['assistants'], 0)
+
+    def test_midturn_reminder_respects_second_submission_before_rollout(self):
+        self.first_input()
+        dispatch(dict(self.event, hook_event_name='UserPromptSubmit', prompt='another detail'))
+        self.complete('AgentMessage', phase='commentary')
+        self.assertEqual(self.after_request(), {})
+        self.assertEqual(dispatch(dict(self.event, hook_event_name='PostToolUse')), {})
+        self.steer.assert_not_called()
+
+    def test_early_reminder_defers_to_interruption_and_handoff(self):
+        self.first_input()
+        self.complete('AgentMessage', phase='commentary')
+        for command in ('pirten off', 'handoff config turn 2 reserve-turns 1', 'pirten on',
+                        'handoff now'):
+            execute_command('main', command, self.root)
+            self.assertEqual(self.after_request(), {})
+            self.assertEqual(dispatch(dict(self.event, hook_event_name='PostToolUse')), {})
+        execute_command('main', 'handoff off', self.root)
+        dispatch(dict(self.event, hook_event_name='Interrupt'))
+        self.assertEqual(self.after_request(), {})
+        self.assertEqual(dispatch(dict(self.event, hook_event_name='PostToolUse')), {})
+        self.steer.assert_not_called()
+
+    def test_direct_answer_waits_for_stop_handoff_check(self):
+        self.assertEqual(self.after_request(), {})
+        self.steer.assert_not_called()
+        self.assertEqual(dispatch(self.event), {})
+        self.steer.assert_called_once_with('main', 't', pirten.REVIEW)
+
+    def test_tool_reminder_yields_to_request_cutoff_even_with_handoff_off(self):
+        self.first_input()
+        execute_command('main', 'handoff config request 2 reserve-requests 1', self.root)
+        execute_command('main', 'handoff off', self.root)
+        self.write(self.parent, 'response_item', type='function_call', call_id='call')
+        self.write(self.parent, 'token_usage_record', thread_id='main', response_id='request-1',
+                   thread_token_usage=dict(total_tokens=200))
+        self.assertEqual(self.after_request(), {})
+        self.assertEqual(dispatch(dict(self.event, hook_event_name='PostToolUse')), {})
+        self.steer.assert_not_called()
+
+    def test_tool_hook_waits_for_local_input_and_never_uses_a_closed_turn(self):
+        self.parent.write_text('')
+        self.write(self.parent, 'session_meta', id='main')
+        self.write(self.parent, 'event_msg', type='task_started', turn_id='t')
+        event = dict(self.event, hook_event_name='PostToolUse')
+        self.assertEqual(dispatch(event), {})
+        self.complete('UserMessage', sid='main')
+        for extra in (dict(agent_id='child'), dict(thread_id='other'), dict(turn_id='different')):
+            self.assertEqual(dispatch({**event, **extra}), {})
+        self.write(self.parent, 'event_msg', type='task_complete', turn_id='t')
+        self.assertEqual(dispatch(event), {})
+        self.steer.assert_not_called()
 
     def test_shared_rule_is_opt_in_and_applies_to_any_configured_model_prefix(self):
         execute_command('main', 'default reset', self.root)
@@ -237,6 +356,16 @@ class PirtenTests(unittest.TestCase):
         self.assert_summary(dispatch(self.event), 1, 1)
         self.steer.assert_not_called()
 
+    def test_in_reply_counts_also_suppress_notification_on_the_reminder_path(self):
+        self.complete('UserMessage')
+        prompt = dict(self.event, hook_event_name='UserPromptSubmit', prompt='follow-up')
+        line = dispatch(prompt)['hookSpecificOutput']['additionalContext'].splitlines()[1]
+        self.assertIn('会话统计｜第 1 轮', line)
+        self.complete('AgentMessage', phase='final_answer')
+        self.assertEqual(dispatch(dict(self.event, last_assistant_message='done\n' + line)), {})
+        self.assertEqual(self.log()['last_summary']['replies'], 2)
+        self.steer.assert_not_called()
+
     def test_summary_survives_toggling_reminders_without_duplicate_stop_output(self):
         self.complete('UserMessage')
         self.complete('AgentMessage')
@@ -256,7 +385,8 @@ class PirtenTests(unittest.TestCase):
         self.assertEqual(dispatch(self.event), {})
         with patch.dict(os.environ, CODEX_SESSION_CONTROLS_PIRTEN='0'):
             self.assertEqual(dispatch(self.event), {})
-        dispatch(dict(self.event, hook_event_name='UserPromptSubmit', prompt=pirten.REVIEW))
+        reminder = dispatch(dict(self.event, hook_event_name='UserPromptSubmit', prompt=pirten.REVIEW))
+        self.assertNotIn('会话统计', str(reminder))
         execute_command('main', 'pirten off', self.root)
         # The callback arrived before the second user message was written.
         self.assertEqual(dispatch(self.event), {})
@@ -563,14 +693,15 @@ class PirtenTests(unittest.TestCase):
         self.assertEqual(dispatch(self.event), {})
         self.steer.assert_not_called()
 
-    def test_legacy_progress_phase_is_not_a_formal_answer(self):
+    def test_legacy_progress_triggers_reminder_without_counting_as_an_answer(self):
         self.parent.write_text('')
         self.write(self.parent, 'session_meta', id='main')
         self.write(self.parent, 'event_msg', type='task_started', turn_id='t')
         self.message('user', 'first question')
         self.message('assistant', 'still working', phase='progress')
         dispatch(self.event)
-        self.steer.assert_not_called()
+        self.steer.assert_called_once()
+        self.assertEqual(self.log()['final_answers'], 0)
         self.message('assistant', 'result', phase='final_answer')
         dispatch(self.event)
         self.steer.assert_called_once()
@@ -823,7 +954,7 @@ class PirtenTests(unittest.TestCase):
         self.assertFalse((self.root / 'diagnostics/main.json').exists())
         self.steer.assert_called_once_with('main', 't', '注意依照指令推进，有不明白的地方请询问用户')
 
-    def test_first_real_input_requires_a_new_final_reply_before_the_reminder(self):
+    def test_only_an_action_after_the_first_real_input_triggers_the_reminder(self):
         self.parent.write_text('')
         self.write(self.parent, 'session_meta', id='main')
         self.write(self.parent, 'event_msg', type='task_started', turn_id='t')
@@ -831,9 +962,10 @@ class PirtenTests(unittest.TestCase):
         self.assertEqual(dispatch(self.event), {})
         self.complete('UserMessage', id='real')
         self.assertEqual(dispatch(self.event), {})
+        self.steer.assert_not_called()
         self.complete('AgentMessage', phase='commentary')
         self.assertEqual(dispatch(self.event), {})
-        self.steer.assert_not_called()
+        self.steer.assert_called_once()
         self.complete('AgentMessage', id='real-reply')
         self.assertEqual(dispatch(self.event), {})
         self.steer.assert_called_once_with('main', 't', '注意依照指令推进，有不明白的地方请询问用户')

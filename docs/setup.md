@@ -62,13 +62,14 @@ before trying a command from the development branch.
 Run `/hooks` in Codex CLI to review the definitions and trust the ones you
 intend to run. Check again when a definition changes. The official
 [Codex hooks guide](https://learn.chatgpt.com/docs/hooks) describes trust and
-lifecycle events. The project registers these nine handlers.
+lifecycle events. The project registers these ten handlers.
 
 | Event | What this tool does |
 | --- | --- |
 | `SessionStart` | Initializes settings and can restore excerpts on resume or compaction. |
-| `UserPromptSubmit` | Handles `:cs` commands locally or adds rules and relevant excerpts to an ordinary prompt. |
-| `PostToolUse` | Checks usage during a long turn and can save a draft or issue a wrap-up notice. |
+| `UserPromptSubmit` | Handles `:cs` commands locally or adds rules, relevant excerpts and an optional [counts line](handoff.md#end-of-reply-counts) to an ordinary prompt. |
+| `PostModelRequest` | Checks for the first progress update or tool call after a successful model request. |
+| `PostToolUse` | Checks for a reminder after a tool completes, checks usage and can save a draft or issue a wrap-up notice. |
 | `PreToolUse` | Blocks subagent delegation on matching models when the block is enabled. |
 | `Stop` | Records the answer, checks handoff first, evaluates the one-time input reminder and can show [message counts](handoff.md#end-of-reply-counts) below the reply. |
 | `SubagentStop` | Checks a direct child for an optional follow-up only when delegation is allowed. |
@@ -80,13 +81,13 @@ Send `:cs help` **by itself** in a Codex prompt. The hook returns a local
 message prefixed with `[cs]`. Only intercepted commands skip the model turn.
 A normal prompt exercises the recording path. After a normal reply,
 `:cs doctor` can show observed events for that session. A successful help
-response alone does not test the remaining eight handlers.
+response alone does not test the remaining nine handlers.
 
 <a id="pirten-reviews"></a>
 
 ## Shared model prefixes and the input reminder
 
-Rerun `install` after upgrading. Review `PreToolUse` and `SubagentStop` in
+Rerun `install` after upgrading. Review `PostModelRequest`, `PreToolUse` and `SubagentStop` in
 `/hooks`. Registration alone cannot establish trust. Inspect existing
 prefixes on upgrade because all three automatic features now use
 `handoff.model_prefixes`. The built-in list is empty.
@@ -106,13 +107,18 @@ prefixes on upgrade because all three automatic features now use
 
 ### Sending one reminder
 
-After the first question and its first completed answer, `Stop` can send
-one prompt if the thread still has only one user input.
+After the first user input, `PostModelRequest` checks the thread for a progress
+update or a tool call. `PostToolUse` can also check when the tool completes,
+including when the client skips `PostModelRequest`. For a direct answer,
+`Stop` handles the check. The first eligible callback can send one prompt
+if the thread still has only one user input.
 
 > 注意依照指令推进，有不明白的地方请询问用户
 
-The hook waits for the input to appear and for an answer after that input.
+The Stop report waits for the input to appear and for an answer after that input.
 Commentary, duplicate callbacks and earlier answers cannot satisfy the wait.
+An early reminder preserves the task's first answer for recall and handoff.
+Progress updates and tools do not increase the completed turn count.
 Two inputs rule out a reminder, regardless of the assistant message count.
 The hook never requests more replies to reach a message count.
 

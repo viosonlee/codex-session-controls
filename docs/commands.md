@@ -61,9 +61,9 @@ It starts empty. For example, use `:cs default handoff model-prefix demo`
 for future sessions or `:cs handoff config model-prefix demo` for this one.
 The calling model must match even with `:cs pirten on`.
 
-After the first question and completed reply the client can send one
-reminder, “注意依照指令推进，有不明白的地方请询问用户”. A second user input
-prevents it. Progress and repeated callbacks cannot trigger another prompt.
+After the first progress update, tool call or direct answer, the client can
+send one reminder, “注意依照指令推进，有不明白的地方请询问用户”. A second user input
+prevents it. Further progress and repeated callbacks cannot trigger another prompt.
 Handoff and the shared request cutoff take priority.
 
 | Command | Effect |
@@ -184,6 +184,24 @@ The first regular hook saves the session settings. Changing defaults leaves
 existing sessions alone. To restart only the handoff period, read about
 [handoff reset](handoff.md#reset-and-retention) first.
 
+## Starting sessions
+
+| Command | Effect |
+| --- | --- |
+| `:cs new` | Open an independent blank session in the same workspace. |
+| `:cs new TASK` | Create a session and immediately submit TASK. |
+| `:cs handoff launch` | Submit this cycle's validated final handoff once. |
+| `:cs handoff auto-launch auto` | After a verified delivery, use this session's model prefix list to decide whether to launch. |
+| `:cs handoff auto-launch on` or `off` | Always launch on delivery, or leave it manual. The initial setting is `off`. |
+| `:cs launch mode auto` | Prefer Paseo and use native Codex if unavailable before creation. |
+| `:cs launch mode paseo` or `native` | Require that backend. |
+| `:cs launch status` | Show policy, depth and the latest manual and handoff launch results. |
+| `:cs launch check` | Check the local Paseo binding, Codex executable and inherited settings without creating a session. |
+| `:cs default handoff auto-launch auto` | Set the launch rule for new sessions. Also accepts `on` and `off`. |
+| `:cs default launch mode auto` | Set the backend for new sessions. Also accepts `paseo` and `native`. |
+
+Read [launch requirements and outcomes](handoff.md#start-a-new-session) before enabling automation.
+
 ## Handoff and maintenance
 
 | Command | Effect |
@@ -191,6 +209,9 @@ existing sessions alone. To restart only the handoff period, read about
 | `:cs handoff on` | Enable handoff manually and initialize a new attempt cycle. |
 | `:cs handoff off` | Disable handoff manually and cancel queued or requested work. |
 | `:cs handoff auto` | Remove a manual override and check the current model against this session's list. |
+| `:cs handoff counts reply` | Show the [current turn and previous reply's counts](handoff.md#end-of-reply-counts) in normal replies. Stop reports the remaining budget. This is the default. |
+| `:cs handoff counts hook` | Only use the Stop notification. The client controls its visibility. |
+| `:cs default handoff counts reply` or `hook` | Set the display mode for future sessions. |
 | `:cs handoff config model-prefix demo-` | Set one [model prefix](handoff.md#automatic-mode) for this session. Manual overrides stay in effect. |
 | `:cs handoff config model-prefix demo-,Lab/` | Replace this session's list. Separate prefixes with commas and no spaces. Any prefix can match. |
 | `:cs handoff config model-prefix ""` | Clear the list for this session. In automatic mode, no model will match. |

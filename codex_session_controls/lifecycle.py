@@ -8,12 +8,12 @@ from pathlib import Path
 import re
 import sqlite3
 
-from . import fidelity, history_query, pirten, request_budget
+from . import fidelity, history_query, launcher, pirten, request_budget
 from .archive import archive_sync
 from .memory import Memory, journal, open_memory, shared_path
-from .pirten_rollout import StopSummary
+from .pirten_rollout import ACTION_EVENTS, StopSummary
 from .state import SessionState, load_state, locked_file, matching_model_prefixes, save_state, session_path, utc_now
-from .transcript import handoff_model, model_rollout, sync, sync_usage
+from .transcript import handoff_model, is_review_reply, model_rollout, sync, sync_usage
 from .handoff import (PROMPT_BYTES, clear_handoff_checkpoints, clear_handoff_error, handoff_error_message,
                       has_handoff_draft, observe_handoff_tokens,
                       render_deterministic_handoff, render_handoff_prompt, save_handoff,
@@ -21,7 +21,8 @@ from .handoff import (PROMPT_BYTES, clear_handoff_checkpoints, clear_handoff_err
 from .redaction import redact
 
 RECOVERY_EVENTS = ('PostToolUse', 'Interrupt', 'SessionEnd')
-EVENTS = ('UserPromptSubmit', 'SessionStart', 'Stop', 'PreCompact', *RECOVERY_EVENTS, 'SubagentStop', 'PreToolUse')
+EVENTS = ('UserPromptSubmit', 'SessionStart', 'Stop', 'PreCompact', *RECOVERY_EVENTS, 'SubagentStop',
+          'PreToolUse', 'PostModelRequest')
 AGENT_TOOLS = ('spawn_agent', 'spawn_agents_on_csv', 'resume_agent', 'followup_task', 'send_input', 'send_message')
 # Codex can flatten a namespace directly onto the function name, e.g.
 # collaborationspawn_agent. Keep this allowlist shared with the installer.
@@ -180,6 +181,7 @@ def _request_handoff(memory: Memory, material: dict, *, retry_reason: str = '') 
 
 def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path,
                   message: str | None) -> dict | StopSummary | None:
+    requested = memory.meta['handoff_state'] == 'requested'
     result = _advance_handoff(memory, state, event, root, message)
     if result:
         memory.meta.get('pirten_review_turns', {}).pop(event.get('turn_id') or '', None)
@@ -197,14 +199,24 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path,
             return {}
         matched = memory.meta.get('handoff_auto_match')
         if state.handoff.enabled and not event.get('stop_hook_active'):
+            footer = memory.meta.get('reply_counts', {})
+            last_line = message.rstrip().rpartition('\n')[2].strip() if isinstance(message, str) else ''
+            in_reply = (state.handoff.counts == 'reply' and footer.get('turn') == turn
+                        and footer.get('line') == last_line)
             if not matched or not state.pirten.limit(root):
-                return pirten.summary_only(event, root, memory.meta, requests, state.handoff.request_cutoff)
+                return pirten.summary_only(event, root, memory.meta, requests, state.handoff.request_cutoff,
+                                           in_reply=in_reply)
             previous = memory.meta.get('stop_counts', {}).get('last_summary')
-            return StopSummary(requests, state.handoff.request_cutoff, previous)
+            return StopSummary(requests, state.handoff.request_cutoff, previous, in_reply=in_reply)
         # An explicit handoff on/off overrides only handoff, not the model rule.
         return None if matched else {}
     if not memory.is_prior_handoff_turn(event.get('turn_id')):
         pirten.cancel(event, root)
+    if requested and memory.meta['handoff_state'] == 'delivered' and launcher.automatic(state, memory.meta):
+        turn = event.get('turn_id')
+        if (event.get('agent_id') in (None, '', state.session_id) and event.get('agent_type') in (None, '', 'main')
+                and not (turn and (turn == memory.meta.get('interrupted_turn') or turn in memory.meta['aborted_turns']))):
+            return {'_launch': launcher.identity(memory.meta)}
     return result
 
 
@@ -250,7 +262,8 @@ def _advance_handoff(memory: Memory, state: SessionState, event: dict, root: Pat
             return _manual_required(memory, 'save_failed')
         clear_handoff_error(memory.meta)
         memory.meta.update(handoff_state='delivered', handoff_completed_at=created,
-                           handoff_output_path=str(path), handoff_material=material)
+                           handoff_output_path=str(path), handoff_material=material,
+                           handoff_cwd=memory.meta.get('cwd'))
         return {}
     if current in {'delivered', 'failed', 'manual_required'}:
         return {}
@@ -292,6 +305,50 @@ def _advance_handoff(memory: Memory, state: SessionState, event: dict, root: Pat
 
 def _budget(memory: Memory) -> int:
     return min(MAX_BYTES, memory.meta.get('remaining', MAX_BYTES * 4) // 4)
+
+
+def _turn_before_handoff(memory: Memory, state: SessionState, turn: str) -> tuple[int, str] | None:
+    """Reserve the current turn for handoff before sending a reminder or showing counts."""
+    meta, policy = memory.meta, state.handoff
+    if (request_budget.estimate(meta) or 0) >= policy.request_cutoff or 'handoff_pending_tokens' in meta:
+        return None
+    completed, quality = memory.turn_stats(exclude_turn=turn)
+    if policy.enabled and completed - meta['handoff_turn_baseline'] + 1 >= policy.turn_cutoff:
+        return None
+    return completed + 1, quality
+
+
+def _reply_counts(memory: Memory, state: SessionState, event: dict, root: Path, context: str) -> str:
+    """Only quote usage from a completed Stop. This turn's balance comes at Stop."""
+    turn = event.get('turn_id')
+    policy = state.handoff
+    meta = memory.meta
+    if (not policy.enabled or policy.counts != 'reply' or not turn or not event.get('prompt')
+            or meta['handoff_state'] != 'idle'
+            or event.get('agent_id') not in (None, '', state.session_id)
+            or event.get('agent_type') not in (None, '', 'main')):
+        return context
+    current = _turn_before_handoff(memory, state, turn)
+    if current is None:
+        return context
+    number, quality = current
+    line = f"会话统计｜{'约' if quality != 'exact' else ''}第 {number} 轮"
+    report = pirten.last_summary(root, state.session_id, meta)
+    if report:
+        detail = '（含自动补充）' if report.get('reminder') is True else ''
+        line += (f"｜上次回复结束时：用户输入 {report['users']} 条{detail}，正式回复 {report['replies']} 条，"
+                 f"进度 {report['commentary']} 条")
+        if 'requests' in report:
+            line += f"，请求估算 {report['requests']}/{report['cutoff']}"
+    hint = ('仅在本轮普通最终回复末尾另起一行，原样附上最新一条统计。用户要求优先。'
+            '严格格式（如纯 JSON）、交接稿、进度消息及交付文件中请省略。不要为统计调用工具。\n' + line)
+    # Keep instructions outside the untrusted history block. Prefer existing
+    # rules and recall when there is no room for the complete line.
+    combined = '\n\n'.join(filter(None, (hint, context)))
+    if len(combined.encode()) > _budget(memory):
+        return context
+    meta['reply_counts'] = dict(turn=turn, line=line)
+    return combined
 
 
 def _recall(memory: Memory, state: SessionState, query: str, root: Path, cwd: Path, turn: str = '') -> list[dict]:
@@ -384,6 +441,11 @@ def _context(state: SessionState, memory: Memory, items: list[dict], previous: d
 
 
 def handle(event: dict, root: Path) -> dict:
+    if event['hook_event_name'] == 'PostModelRequest':
+        sid = event['session_id']
+        if (event.get('kind') != 'sampling' or event.get('status') != 'completed'
+                or not _main_action(event, sid) or not pirten.can_remind_early(root, sid)):
+            return {}
     if event['hook_event_name'] == 'PreToolUse':
         tool = event.get('tool_name')
         if not isinstance(tool, str) or not re.fullmatch(AGENT_MATCHER, tool):
@@ -440,6 +502,10 @@ def handle(event: dict, root: Path) -> dict:
     # Serialize recording with policy changes, including the resume cursor update.
     with locked_file(path):
         state = load_state(sid, root)
+        if event['hook_event_name'] == 'PostModelRequest' and (
+                not state.pirten.limit(root) or not state.handoff.model_prefixes or
+                event.get('model') and not matching_model_prefixes(event['model'], state.handoff.model_prefixes)):
+            return {}
         was_enabled = state.handoff.enabled
         queued = state.fidelity_pending
         result = _handle(event, root, state)
@@ -447,6 +513,17 @@ def handle(event: dict, root: Path) -> dict:
             save_state(state, root)
     if result is None or isinstance(result, StopSummary):
         return pirten.stop(event, root, matched_prefixes=state.handoff.model_prefixes, summary=result)
+    if '_launch' in result:
+        # The handoff and its journal must be committed before starting another client.
+        try:
+            summary = launcher.launch(sid, root, expected=result['_launch'],
+                                      cwd=Path(event['cwd']) if event.get('cwd') else None,
+                                      transcript_path=event.get('transcript_path'), model=event.get('model'),
+                                      effort=event.get('effort') or event.get('reasoning_effort'),
+                                      turn_id=event.get('turn_id') or '')
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError, sqlite3.Error):
+            summary = 'launch not confirmed. Check :cs launch status and :cs handoff show'
+        return {'systemMessage': '[cs] ' + summary}
     if event['hook_event_name'] == 'SessionEnd' and (root / 'storage.json').is_file():
         from .storage import automatic
         from .state import record_hook_failure
@@ -455,6 +532,12 @@ def handle(event: dict, root: Path) -> dict:
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
             record_hook_failure(sid, root, 'storage', type(exc).__name__)
     return result
+
+
+def _main_action(event: dict, sid: str) -> bool:
+    return (event.get('thread_id', sid) == sid and event.get('agent_id') in (None, '', sid)
+            and event.get('agent_type') in (None, '', 'main') and not event.get('stop_hook_active')
+            and bool(event.get('turn_id') and event.get('transcript_path')))
 
 
 def _handle(event: dict, root: Path, state: SessionState) -> dict | StopSummary | None:
@@ -471,6 +554,15 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict | StopSummary 
         if not prior:
             apply_handoff_model(memory, state, model=event.get('model'),
                                 transcript_path=transcript_path, turn_id=turn)
+        check_input = (name in ACTION_EVENTS and not prior and meta.get('handoff_auto_match') is True
+                       and meta['handoff_state'] == 'idle' and meta.get('last_event') != 'SessionEnd'
+                       and turn != meta.get('interrupted_turn') and turn not in meta.get('aborted_turns', [])
+                       and (name == 'PostModelRequest' or _main_action(event, sid)
+                            and state.pirten.limit(root) > 0 and pirten.can_remind_early(root, sid)))
+        if name == 'PostModelRequest' and not check_input:
+            return {}
+        if name in ('SessionStart', 'UserPromptSubmit'):
+            launcher.remember_depth(meta, str(event.get('prompt') or ''))
         if name == 'UserPromptSubmit':
             if turn and meta.get('interrupted_turn') == turn:
                 meta.pop('interrupted_turn')
@@ -484,20 +576,26 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict | StopSummary 
             meta.update(last_event=name, last_event_at=utc_now())
             meta.pop('storage_active', None)
         if (name in RECOVERY_EVENTS and not state.handoff.enabled
-                and meta['handoff_state'] not in {'armed', 'requested'}):
+                and meta['handoff_state'] not in {'armed', 'requested'}
+                and not check_input):
             return {}
         meta.update(last_event=name, last_event_at=utc_now())
         meta.setdefault('hook_times', {})[name] = meta['last_event_at']
-        if name == 'PostToolUse':
+        if name in ACTION_EVENTS:
             if prior or meta['handoff_state'] not in {'idle', 'armed'}:
                 return {}
-            if not paused:
+            if not paused or check_input:
                 # Most tool completions need no history indexing or archive work.
-                sync_usage(memory, transcript_path, state.handoff, session_id=sid)
+                sync_usage(memory, transcript_path, state.handoff, session_id=sid, enabling=check_input)
                 request_budget.refresh(memory, sid, event.get('model_provider'))
                 observe_handoff_tokens(meta, state.handoff)
-                if not _tool_checkpoint_due(meta, state):
+                if check_input and _turn_before_handoff(memory, state, turn) is not None:
+                    # Release the session lock before the client can submit the steer.
+                    return None
+                if name == 'PostModelRequest' or not state.handoff.enabled and meta['handoff_state'] == 'idle':
                     return {}
+            if not paused and not _tool_checkpoint_due(meta, state):
+                return {}
         if paused and turn:
             # A late transcript write or Stop can arrive after controls are re-enabled.
             memory.meta['paused_turn'] = turn
@@ -570,7 +668,7 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict | StopSummary 
             if memory.meta.get('handoff_state') == 'requested' and isinstance(message, str):
                 return _stop_handoff(memory, state, event, root, message)
             if message:
-                label = 'pirten_review' if turn in meta.get('pirten_review_turns', {}) else ''
+                label = 'pirten_review' if is_review_reply(meta, turn) else ''
                 memory.add('assistant', message, turn, label=label)
         memory.checkpoint(policy)
         if name == 'Stop':
@@ -640,6 +738,8 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict | StopSummary 
             memory.meta.pop('restore')
         if name == 'SessionStart':
             memory.meta['injected'] = previous
+        elif name == 'UserPromptSubmit' and not prior and not review_kind and not pending_handoff:
+            context = _reply_counts(memory, state, event, root, context)
     if context:
         return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': context}}
     return {}

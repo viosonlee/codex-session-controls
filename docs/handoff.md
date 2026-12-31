@@ -3,8 +3,8 @@
 [Home](../README.md) · [中文首页](../README.zh-CN.md) · [Commands](commands.md) · [History access](history.md#authorizing-a-handoff)
 
 A handoff is a copyable `SESSION_HANDOFF` message for continuing a task in a
-fresh conversation. You decide what to share and where to paste it. A
-handoff does not open a new thread or grant access to history.
+fresh conversation. By default you decide where to paste it. Optional
+launches can send it directly. Neither route grants access to history.
 
 ## Try a one-time handoff
 
@@ -16,6 +16,61 @@ handoff does not open a new thread or grant access to history.
 4. Review the final message for accuracy and sensitive information. Use
    `:cs handoff show` to retrieve a copyable version. Paste it in the new
    conversation and tell Codex what to do next.
+
+## Start a new session
+
+Send `:cs launch check` to inspect availability without sending a task.
+`:cs new` creates an empty session. Add a task to start work immediately.
+`:cs handoff launch` requires a saved, validated final for this cycle. It
+rechecks the file and sends only the masked final with a continuation
+instruction. Drafts, evidence JSON and fallback previews stay local.
+
+The built-in automatic launch setting is `off`, including on upgrade.
+`:cs handoff auto-launch auto` uses the same case-sensitive model prefix
+list as automatic handoff. `on` accepts any model. Both apply when a new
+final is saved, including a one-time `:cs handoff now` request. Neither
+changes the handoff thresholds or replays a previous delivery. Use
+`:cs default handoff auto-launch auto` to apply the matching rule to future sessions.
+
+The default limit is three consecutive automatic continuations. To change
+the limit for existing and future sessions on this machine, set
+`{"max_auto_depth": 10}` in `launch.json` in the local data directory
+(normally `~/.codex/session-controls/`). Use an integer from 1 to 10.
+A missing or invalid setting uses the default. Check the current count
+and limit with `:cs launch status`. At the limit, review the next handoff
+and use `:cs handoff launch` to continue manually.
+
+The default `:cs launch mode auto` uses these backends in order.
+
+1. Local Paseo needs Node.js and a Paseo CLI installation with
+   `@getpaseo/client`, `ws`, a local owner socket and caller-selected agent IDs.
+   The adapter checks the source thread, workspace, directory and daemon.
+   A new independent agent appears in that workspace. The client decides
+   which tab has focus. The target ID is a Paseo agent ID.
+2. Native Codex runs a prompt in a detached `codex exec --json` process.
+   Check `:cs launch status` for the Codex thread ID and use
+   `codex resume THREAD_ID` after the run. Background turns cannot prompt
+   for interactive approvals. A blank launch opens the Codex TUI in tmux,
+   GNOME Terminal, Xfce Terminal, Konsole or xterm. Without a compatible
+   terminal the result is `no_terminal`.
+
+Both use the same working directory. A live model or effort takes priority,
+then the bound Paseo settings and local turn context. An unavailable value
+uses the client default. Sensitive masked model names cannot be forwarded.
+Native tasks use the recorded read-only or workspace-write sandbox, falling
+back to read-only. Select `:cs launch mode paseo` or `:cs launch mode native`
+to require one backend. Prefix the command with `default` after `:cs` to
+set the backend for future sessions.
+
+Check `:cs launch status` after a launch. `created` means a blank agent
+was created, `sent` means its first prompt was accepted. Native `queued`
+and `terminal_requested` only confirm the launch request. Native background
+work can progress to `running`, `completed` or `failed`. A blocked binding,
+an uncertain creation or an unconfirmed first message never causes a second
+backend to run. If you see `unknown`, `delivery_unknown` or a stuck `starting`,
+check the target and request IDs before doing more work. Repeating
+`:cs handoff launch` returns the recorded result for that delivery unless
+creation was ruled out. You can still recover the text with `:cs handoff show`.
 
 ## Read the state
 
@@ -87,22 +142,41 @@ underway can discard its pending state.
 
 ## End-of-reply counts
 
-With monitoring on, a normal main-thread reply below the cutoffs can show
-a single line of [Stop hook output](https://github.com/openai/codex/blob/main/codex-rs/hooks/schema/generated/stop.command.output.schema.json)
-under the reply. The hook uses `systemMessage` and leaves the answer intact.
-It makes no extra model request. If the client hides hook messages, check
-`last stop` in `:cs handoff status` for the last reported counts.
+With monitoring on, `:cs handoff counts reply` is the default. The
+[Codex UserPromptSubmit hook](https://learn.chatgpt.com/docs/hooks) supplies
+a short line for Codex to copy at the end of an ordinary main-thread answer.
+This uses a little context and makes no extra model request. The line can
+appear in clients that display only the assistant's answer.
 
-The line shows cumulative user inputs and assistant messages, split into
-final answers and progress updates. The [input reminder](setup.md#sending-one-reminder)
-uses the same counts. A confirmed reminder counts as a user input and is
-marked as such. The hook waits for the reply to that input. Turning off
-reminders leaves the summary available. An active handoff takes priority.
+> 会话统计｜第 4 轮｜上次回复结束时：用户输入 3 条，正式回复 3 条，进度 5 条，请求估算 42/90
+
+- The turn number includes the current turn. Extra inputs in that turn
+  keep the same number. A handoff reset leaves the session total intact.
+- Message counts, the request estimate and its cutoff come from the same
+  completed Stop. Later changes to the cutoff leave that record intact.
+  Missing fields are omitted.
+- Codex is asked to skip the line for strict formats, handoffs, progress
+  messages and deliverables. It can omit or change the line. The hook skips
+  the hint when recording is paused, a handoff is due, or rules and recall
+  leave insufficient context. Use `:cs handoff counts hook` for automation
+  that requires unchanged answers. Prefix either command with `default`
+  after `:cs` to set the mode for future sessions.
+
+At Stop, the hook refreshes usage to include requests made during the turn.
+When the answer contains the exact counts line, clients that display
+`systemMessage` receive a separate budget update if usage is available.
+
+> 本次回复结束时｜请求估算 73/90，距交接线还剩 17 次
+
+If the line is missing, the notification also includes the completed message
+counts. Clients that hide notifications can use `:cs handoff status` to see
+`last stop requests` alongside the current usage.
+
+The [input reminder](setup.md#sending-one-reminder) uses the same counts.
+A confirmed reminder counts as a user input and is marked as such. The Stop
+report waits for the answer to that input. An active handoff takes priority.
 Duplicate callbacks, interrupted turns, child stops and incomplete or
-unverifiable transcripts do not produce a new summary.
-
-When available, the line also shows estimated requests used and remaining
-until the configured request cutoff. Token or turn limits can trigger earlier.
+unverifiable transcripts do not produce a new Stop report.
 
 ## Budgets
 

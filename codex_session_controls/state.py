@@ -72,6 +72,10 @@ class HandoffPolicy:
     # An explicit handoff on/off overrides the model rule for this session.
     mode: str = "auto"
     model_prefixes: list[str] = field(default_factory=list)
+    # Sending a handoff to another model turn is a separate opt-in on upgrades.
+    auto_launch: str = "off"
+    launch_mode: str = "auto"
+    counts: str = "reply"
 
     @property
     def model_prefix(self) -> str:
@@ -295,6 +299,9 @@ def _normalize(raw: dict[str, Any], session_id: str, *, defaults: bool = False) 
         enabled=handoff_enabled,
         mode=handoff_mode,
         model_prefixes=model_prefixes,
+        auto_launch=handoff_raw.get("auto_launch") if handoff_raw.get("auto_launch") in ("auto", "on") else "off",
+        launch_mode=handoff_raw.get("launch_mode") if handoff_raw.get("launch_mode") in ("native", "paseo") else "auto",
+        counts="hook" if handoff_raw.get("counts") == "hook" else "reply",
         token_threshold=_positive_int(handoff_raw.get("token_threshold"), DEFAULT_HANDOFF_TOKEN_THRESHOLD),
         turn_threshold=_positive_int(handoff_raw.get("turn_threshold"), DEFAULT_HANDOFF_TURN_THRESHOLD),
         reserve_tokens=_nonnegative_int(handoff_raw.get("reserve_tokens"), DEFAULT_HANDOFF_RESERVE_TOKENS),

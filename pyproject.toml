@@ -17,6 +17,9 @@ codex-session-controls = "codex_session_controls.cli:main"
 packages = ["codex_session_controls"]
 include-package-data = false
 
+[tool.setuptools.package-data]
+codex_session_controls = ["paseo_launch.mjs"]
+
 [build-system]
 requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"

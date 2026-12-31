@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- The one-time input reminder can now follow the first progress update or
+  tool call. Rerun `install` and review `PostModelRequest` in `/hooks`.
+  `PostToolUse` and `Stop` also check for a reminder.
+- With handoff monitoring enabled, ordinary replies show the [current turn
+  and previous reply's counts](docs/handoff.md#end-of-reply-counts).
+  Stop reports the remaining request budget after the reply finishes.
+  Use `:cs handoff counts hook` for the previous notification-only behavior.
+- Added independent blank and prompted sessions, manual launch of a verified
+  handoff and opt-in automatic continuation using the handoff model prefixes.
+  Launches inherit the current model and reasoning effort when available.
+- Added local Paseo and native Codex backends, duplicate delivery protection,
+  a configurable local limit (three automatic continuations by default)
+  and launch diagnostics. See the
+  [launch guide](docs/handoff.md#start-a-new-session).
+
 ## 0.6.1
 
 ### Upgrade

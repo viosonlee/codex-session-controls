@@ -208,6 +208,8 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(first_path, path)
             data = json.loads(path.read_text())
             self.assertEqual(data["description"], "keep me")
+            self.assertEqual(data["hooks"]["PostModelRequest"],
+                             [{"hooks": [{"type": "command", "command": hook_command()}]}])
             matcher = data["hooks"]["PreToolUse"][0]["matcher"]
             self.assertRegex("spawn_agent", matcher)
             self.assertRegex("collaboration.spawn_agent", matcher)

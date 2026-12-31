@@ -17,6 +17,9 @@
 | 在当前会话每次压缩后提示 Agent 主动核对历史 | `:cs fidelity on` |
 | 已经丢失细节时，排队恢复一次 | `:cs fidelity recover` |
 | 预览可以复制给新会话的交接稿 | `:cs handoff show` |
+| 在同一工作区新建独立会话 | `:cs new` 或 `:cs new 检查最近一次构建` |
+| 将已通过校验的正式交接稿发给新会话 | `:cs handoff launch` |
+| 检查启动环境或查看最近启动结果 | `:cs launch check` 或 `:cs launch status` |
 | 查看插件占用空间和清理策略 | `:cs storage status` |
 | 只预览清理计划，不写入文件 | `:cs storage clean --dry-run` |
 
@@ -33,12 +36,25 @@ python3 -m codex_session_controls.cli doctor
 ```
 
 1. 确认诊断结果包含 `missing hooks: none`。Hook 使用绝对路径，安装后请保留项目目录和 Python 解释器。
-2. 打开 Codex CLI，输入 `/hooks`，逐项审核这 9 个 Hook，只信任你要启用的定义。
+2. 打开 Codex CLI，输入 `/hooks`，逐项审核这 10 个 Hook，只信任你要启用的定义。
 3. 在 **Codex 对话输入框**中单独发送 `:cs help`。返回内容以 `[cs]` 开头，就说明本地拦截成功。
 
 `:cs` 命令成功被拦截时，无需发起模型请求。桌面应用和 IDE 能否使用这些命令，取决于当前会话是否执行本地 `UserPromptSubmit` Hook 并展示结果。项目尚未逐一实测这些客户端。若模型直接回答了命令，请先看[排障指南](docs/setup.md#troubleshooting)。
 
 [0.6.1 版](CHANGELOG.md#061) 通过现有 Stop Hook 在回复下方显示会话统计。从 [0.6.0](CHANGELOG.md#060) 之前的版本升级时，请核对已有的模型前缀，重新运行安装命令，并在 `/hooks` 审核新增的 Hook。
+
+### 手动启动和自动接续
+
+`:cs new` 创建空白会话，加上任务文字会立即发送首条消息。新会话默认沿用当前工作目录、模型和思考等级，缺少可靠信息时使用客户端默认值。原会话保留。发送任务和交接稿可能产生费用。
+
+自动启动出厂默认关闭。要在达到交接线后自动接续，先配置下方的模型前缀，再在当前会话发送 `:cs handoff auto-launch auto`。要为以后新建的会话启用，发送 `:cs default handoff auto-launch auto`。两者都沿用各自的交接前缀。只有正式稿保存并校验通过后才会启动，包括通过 `:cs handoff now` 请求的正式稿。
+
+连续自动接续默认最多 3 次。在本机数据目录的 `launch.json`（通常为 `~/.codex/session-controls/launch.json`）中写入 `{"max_auto_depth": 10}`，即可将本机已有会话和新会话的上限改为 10 次。可设为 1 到 10 的整数，缺失或无效时使用默认值。用 `:cs launch status` 查看已接续次数和上限。
+
+- `:cs handoff auto-launch off` 关闭当前会话的自动启动，仍可手动发送 `:cs handoff launch`。`on` 允许任何模型在完成正式交接后自动启动。
+- `:cs launch mode auto` 优先使用本机 Paseo，创建前确认不可用时才用原生 Codex。也可选 `paseo` 或 `native`。在 `launch` 前加 `default` 设置新会话的默认方式。
+- Paseo 需要 Node.js、带 SDK 的本地 CLI 和可访问的用户套接字。原生方式有任务时后台运行 `codex exec`，用 `codex resume 线程ID` 接回。空白原生会话需要 tmux 或支持的桌面终端。
+- 用 `:cs launch status` 核对结果。若出现 `unknown`、`delivery_unknown` 或长期停在 `starting`，先检查目标客户端，避免重复执行。详见[启动与恢复](docs/handoff.md#start-a-new-session)。
 
 ### 模型前缀、一次性提示和子代理限制
 
@@ -46,10 +62,11 @@ python3 -m codex_session_controls.cli doctor
 例如，发送 `:cs default handoff model-prefix demo` 设置新会话，或用 `:cs handoff config model-prefix demo` 设置当前会话。
 模型名以小写 `demo` 开头就匹配，包括 `demo-east/model` 和 `demo-new`。仅供应商名称相同不会触发。
 
-- **只补一次。** 用户第一次提问、助手首次正式答完后，若仍只有一条用户输入，插件会尝试通过本机客户端发送「注意依照指令推进，有不明白的地方请询问用户」。进度消息、重复回调和已有两条输入都不会触发补发。助手消息数量没有达标要求。
+- **首次动作后只补一次。** 用户第一次提问后，助手发出进度消息或调用工具时，若仍只有一条用户输入，插件会尝试通过本机客户端发送「注意依照指令推进，有不明白的地方请询问用户」。升级后请重新安装并在 `/hooks` 中审核 `PostModelRequest`。未启用该钩子时，`PostToolUse` 会在工具完成后检查，直接回答时由 `Stop` 兜底。重复回调和后续动作不会重复补发。工具调用和进度消息都不计作正式回复。
 - **交接优先。** 达到共享请求触发点或交接已经开始时，暂停补充输入。用 `:cs handoff status` 查看 Magpie 共享用量估算。
-- **结束时显示会话统计。** 交接监控开启且未达交接线时，主会话正常答完后，支持显示 Hook 提示的客户端会在回复下方显示一行累计统计。示例为「会话统计｜用户输入 3 条｜助手消息 8 条（正式回复 3，进度 5）｜请求估算 42/90，距交接线还剩 48 次」。其中 90 是请求交接线，Token 或轮数也可能先达到上限。
-- 统计和补充提示共用消息计数。确认收到的自动补充计入用户输入，会标明「含自动补充」。等待补充回复时暂不显示，缺少可靠记录时跳过统计，缺少请求用量时只显示消息数。统计本身不调用模型，也不改变回答正文。客户端若隐藏提示，可用 `:cs handoff status` 查看最近一次统计。
+- **回复结束时更新剩余次数。** 交接监控开启时，默认用 `reply` 模式。普通回复末尾显示当前轮数，并标明上次回复结束时的消息数和请求估算。本次回复结束后，Stop 钩子重新核对用量，单独提示「本次回复结束时｜请求估算 73/90，距交接线还剩 17 次」。工具调用和重试期间产生的请求会计入估算。
+- 统计会占用少量上下文，不额外请求模型。严格格式、交接稿和交付文件应省略统计。正文没有统计行时，结束提示还会显示完整消息数。若客户端隐藏结束提示，用 `:cs handoff status` 查看 `last stop requests` 和当前用量。缺少的数据会省略。
+- 如需保持正文原样，用 `:cs handoff counts hook` 只显示客户端支持的 Stop 提示，用 `:cs handoff counts reply` 恢复正文统计。在 `handoff` 前加 `default` 可设置新会话。详见[显示条件和回退行为](docs/handoff.md#end-of-reply-counts)。
 - **匹配时默认禁止派发子代理。** 升级后重新执行安装命令，在 `/hooks` 中审核 `PreToolUse` 和 `SubagentStop`。前者负责拦截派发，后者仅在允许子代理且启用子代理补充任务时工作。等待、查看和停止已有代理仍可用。
 - `:cs pirten off` 关闭当前会话的输入补全。`:cs pirten config block-subagents off` 单独解除子代理限制。用 `:cs pirten status` 查看开关，`:cs pirten logs` 查看记录。
 
@@ -111,7 +128,7 @@ automatic match: no
 Magpie 统计默认关闭。需要时在插件数据目录中新建 `magpie.json`，用 `{"providers":["demo-east","demo-west"]}` 这样的格式填写实际共享额度的渠道名。名单独立于模型前缀，仅保存在本机。启用后，插件按共享会话 ID 统计本机 `~/.config/magpie/usage.jsonl` 的请求。主线程与网关记录去重，另计共享额度的子代理请求和上游已返回成功的取消请求。自动审批（Guardian）单列，暂不计入。用 `:cs handoff status` 查看明细。没有网关数据时沿用本地线程估算，设置 `CODEX_SESSION_CONTROLS_MAGPIE_USAGE=0` 可关闭网关日志读取。详见[请求统计](docs/handoff.md#how-usage-is-counted)。
 
 - `:cs handoff on` 和 `:cs handoff off` 手动固定当前会话的开关。`:cs handoff auto` 恢复按模型名判断。
-- `:cs handoff now` 排队请求一次交接。先让 Codex 完成下一次正常回复，再核对生成的 `SESSION_HANDOFF`，手动复制到新会话。
+- `:cs handoff now` 排队请求一次交接。先让 Codex 完成下一次正常回复。自动启动关闭时，可核对生成的 `SESSION_HANDOFF` 后执行 `:cs handoff launch` 或手动复制。
 - 如果没能完成交接，先用 `:cs handoff status` 查状态和草稿路径，再用 `:cs handoff show` 取回可复制版本。详见[交接与恢复](docs/handoff.md)。
 
 ### 哪些内容会保留

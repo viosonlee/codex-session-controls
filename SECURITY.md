@@ -15,6 +15,21 @@ session IDs, usernames, machine names, private paths and project names.
 Review even masked examples before sharing. No public response timeline
 or supported-version policy has been established.
 
+## Starting sessions
+
+Sending a task or a verified handoff starts a new model turn and may incur
+charges. Auto-launch starts off. It applies to one-time handoffs too when
+enabled. Masking is best effort. Review a final with `:cs handoff show` and
+use manual launch if it could contain private data. No history grant is
+copied. A new session shares the working directory, so avoid simultaneous
+edits from the source. The source journal records launch status, IDs, model
+and effort. The receiving client may keep the full submitted prompt.
+
+Use trusted local Python, Codex, Node.js, Paseo and terminal installations.
+The bridge uses the local owner socket and passes the prompt through stdin.
+An unavailable Paseo installation can select native Codex in automatic
+backend mode. Select `:cs launch mode paseo` to disallow that fallback.
+
 ## Local files
 
 By default, data lives under `$CODEX_HOME/session-controls/`, usually
@@ -36,19 +51,26 @@ Run `:cs doctor` to check the active path.
 | `pirten/` | Reminder logs containing thread and turn IDs, child agent paths, counts, times and outcomes. Storage cleanup removes them with their verified parent session after retention expires. |
 | `pirten.off` | Optional switch that disables input reminders and child follow-ups for this data directory |
 | `magpie.json` | Optional local provider names for estimating shared usage |
+| `launch.json` | Optional local limit on consecutive automatic continuations |
 
 While handoff monitoring is on, [end-of-reply counts](docs/handoff.md#end-of-reply-counts)
 can read this thread's rollout even with reminders or recording off. Counts,
 turn IDs and cursor metadata, including message ID digests, stay in the local
-reminder log or session database. The summary contains no message text.
+reminder log or session database. In the default `reply` mode, the current
+turn number, last recorded message counts and estimated request budget can
+enter model context and the assistant's answer. The line contains no message
+text or identifiers. Use `:cs handoff counts hook` to keep new snapshots
+out of prompts. Previous replies can still include them.
 
 The [input reminder](docs/setup.md#pirten-reviews) can send one prompt
 through the local client and incur model charges. It can read the thread
 rollout even with recording paused and checks local Paseo agent metadata
 when available. The thread log may include a digest of the first submission
 to detect duplicate callbacks. A reminder and its reply remain in the Codex
-rollout. Recognized reminder exchanges are excluded from automatic recall,
-snapshots and handoff material. Manual history queries can still show them.
+rollout. Automatic recall, snapshots and handoff material exclude recognized
+reminder inputs and replies to post-answer reminders. They retain the task
+answer when the reminder arrived during work. Manual history queries can
+still show reminder exchanges.
 
 Review the shared prefix list before upgrading. A match also blocks
 supported subagent calls by default. This depends on Codex invoking a

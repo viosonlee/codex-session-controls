@@ -1,4 +1,4 @@
-"""One input reminder after a completed answer on a matching model."""
+"""One input reminder after the first assistant action on a matching model."""
 from __future__ import annotations
 
 from hashlib import sha256
@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 
-from .pirten_rollout import CHILD_REVIEW, REVIEW, Counts, StopSummary, observe, review_body
+from .pirten_rollout import ACTION_EVENTS, CHILD_REVIEW, REVIEW, Counts, StopSummary, observe, review_body
 from .state import (_atomic_write, codex_home, load_state, locked_file, matching_model_prefixes,
                     record_hook_failure, session_path, utc_now)
 
@@ -93,7 +93,11 @@ def _attempt(log: dict, counts: Counts, action: str, prompt: str, *, status: str
     else:
         log['pending_prompt_hash'] = digest
         log['pending_turn_id'] = counts.turn
-        log['pending_prompt_kind'] = 'parent_task' if action == 'followup_task' else 'review'
+        if action == 'followup_task':
+            log['pending_prompt_kind'] = 'parent_task'
+        else:
+            # A reminder sent during work still leaves the original task unanswered.
+            log['pending_prompt_kind'] = 'early_review' if counts.replies <= counts.replies_before_input else 'review'
     log['status'] = status
 
 
@@ -236,7 +240,8 @@ def review_continuation(event: dict, root: Path) -> bool:
         return False
 
 
-def summary_only(event: dict, root: Path, meta: dict, requests: int | None, cutoff: int) -> dict:
+def summary_only(event: dict, root: Path, meta: dict, requests: int | None, cutoff: int, *,
+                 in_reply: bool = False) -> dict:
     """Manual handoff or reminders off. Keep the cursor out of the reminder log."""
     if not event.get('transcript_path') or not event.get('turn_id'):
         return {}
@@ -250,7 +255,7 @@ def summary_only(event: dict, root: Path, meta: dict, requests: int | None, cuto
             if (counts.users < 2 and review.get('turn_id') == counts.turn
                     and review.get('status') in ACTIVE_REVIEWS):
                 return {}
-            summary = StopSummary(requests, cutoff, review.get('last_summary'))
+            summary = StopSummary(requests, cutoff, review.get('last_summary'), in_reply=in_reply)
             return summary.output(counts, log, review=review)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         pass
@@ -265,13 +270,27 @@ def _review_log(root: Path, sid: str) -> dict:
         return {}
 
 
+def can_remind_early(root: Path, sid: str) -> bool:
+    """Skip further per-action work once a submission or an attempt rules it out."""
+    log = _review_log(root, sid)
+    return not (log.get('inputs_satisfied') or log.get('attempts'))
+
+
 def last_summary(root: Path, sid: str, meta: dict) -> dict | None:
     """The reminder and count-only paths may have been active at different times."""
     fields = ('at', 'users', 'replies', 'commentary')
     reports = (meta.get('stop_counts', {}).get('last_summary'), _review_log(root, sid).get('last_summary'))
     valid = (r for r in reports if isinstance(r, dict) and
              all(type(r.get(key)) is int and r[key] >= 0 for key in fields))
-    return max(valid, key=lambda r: r['at'], default=None)
+    report = max(valid, key=lambda r: r['at'], default=None)
+    if report is None:
+        return None
+    # Older summaries only store message counts. Never pair those with
+    # the current budget, which may have changed since that reply.
+    requests, cutoff = report.get('requests'), report.get('cutoff')
+    if type(requests) is int and type(cutoff) is int and 0 <= requests < cutoff:
+        return report
+    return {key: value for key, value in report.items() if key not in ('requests', 'cutoff')}
 
 
 def _finish(path: Path, log: dict, status: str, counts: Counts, summary: StopSummary | None) -> dict:
@@ -288,8 +307,11 @@ def _review(root: Path, event: dict, child: bool, policy_limit: int,
         return {}, None
     path = _path(root, sid)
     lock = root / 'pirten' / 'reviews.lock'
+    action_event = event.get('hook_event_name') in ACTION_EVENTS
     with locked_file(lock):
         log = _load(path, parent)
+        if action_event and (log['attempts'] or log.get('inputs_satisfied')):
+            return {}, None
         counts = observe(event, sid, child, log)
         if counts is None:
             return {}, None
@@ -306,13 +328,19 @@ def _review(root: Path, event: dict, child: bool, policy_limit: int,
         if child and counts.input_count < 2 and not AGENT_PATH.fullmatch(counts.agent):
             _save(path, log, 'unsupported_agent')
             return {}, None
-        # A delivered input, commentary or a duplicate Stop is not a new
-        # completed reply. Never queue a second steer while the first is in flight.
+        # An action can trigger the first reminder only. Completion, child
+        # assignments, retries and the final summary still belong to Stop.
+        early = (not child and counts.input_count == 1 and not log.get('inputs_satisfied')
+                 and not log['attempts'] and counts.action_after_input
+                 and counts.replies <= counts.replies_before_input)
+        if action_event and not early:
+            _save(path, log, log.get('status', 'idle'))
+            return {}, None
         last_replies = last.get('assistants', 0) - last.get('commentary', 0)
         sent_input = (last.get('action') in ('steer', 'paseo', 'followup_task')
                       and last.get('transport') != 'failed')
         waiting_for_input = sent_input and log.get('status') in PENDING_REVIEWS
-        if (not counts.input_count or counts.replies <= last_replies
+        if not early and (not counts.input_count or counts.replies <= last_replies
                 or (counts.input_count == 1 or waiting_for_input) and counts.replies <= counts.replies_before_input
                 or waiting_for_input and counts.input_count <= last['users']):
             _save(path, log, log.get('status', 'idle'))
@@ -325,7 +353,7 @@ def _review(root: Path, event: dict, child: bool, policy_limit: int,
         if pending and pending[1]['status'] != 'waiting':
             _save(path, log, 'awaiting_child')
             return {}, None
-        # Replies confirm delivery. Their number never triggers a review.
+        # A new reply confirms delivery of an earlier reminder.
         if pending is None and (not needs_input or log.get('inputs_satisfied')):
             return _finish(path, log, 'passed', counts, summary), None
         # A shorter rollout, cancellation or a lost acknowledgement cannot
@@ -410,7 +438,7 @@ def stop(event: dict, root: Path, *, matched_prefixes: list[str] | None = None,
                 return {}
             channel = matches[0]
         elif not child and matched_prefixes == prefixes:
-            # Only the lifecycle handler can confirm a model-less Stop using
+            # Only the lifecycle handler can confirm a model-less event using
             # the session's verified context. Reject a concurrent rule change.
             channel = 'auto'
         else:

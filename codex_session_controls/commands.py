@@ -1,4 +1,4 @@
-"""Parse and execute the zero-model-cost `:cs` command."""
+"""Handle local `:cs` commands, including explicit launches of new model turns."""
 from __future__ import annotations
 
 from dataclasses import asdict, replace
@@ -6,7 +6,7 @@ import re
 import json
 import shlex
 from pathlib import Path
-from . import memory_commands, pirten, request_budget
+from . import launcher, memory_commands, pirten, request_budget
 from .handoff import (clear_handoff_checkpoints, clear_handoff_error, handoff_error_message,
                       has_handoff_draft, read_handoff, render_deterministic_handoff)
 from .lifecycle import apply_handoff_model
@@ -173,6 +173,8 @@ def format_status(state: SessionState, *, prefix: str = "") -> str:
         f"{prefix}pirten: {state.pirten.mode}; max attempts: {state.pirten.max_attempts}; block subagents on match: {'on' if state.pirten.block_subagents else 'off'}",
         f"{prefix}handoff: {'on' if state.handoff.enabled else 'off'}; token threshold: {state.handoff.token_threshold}; turn threshold: {state.handoff.turn_threshold}",
         f"{prefix}handoff mode: {state.handoff.mode} (model prefix: {state.handoff.model_prefix or 'unset'})",
+        f"{prefix}counts: {state.handoff.counts}",
+        f"{prefix}launch mode: {state.handoff.launch_mode}, auto-launch: {state.handoff.auto_launch}",
         f"{prefix}handoff reserve: {state.handoff.reserve_tokens} tokens; {state.handoff.reserve_turns} turns",
         f"{prefix}handoff request threshold: {state.handoff.request_threshold}; reserve: {state.handoff.reserve_requests}",
         f"{prefix}rules: {len(state.rules)}/{DEFAULT_RULE_LIMIT}",
@@ -195,7 +197,8 @@ def _format_defaults(root: Path | None) -> str:
             f"{raw['recall_mode'] if raw['recall'] else 'off'}; handoff "
             f"{selection} ({handoff.token_threshold} tokens/{handoff.turn_threshold} turns); archive "
             f"{'on' if raw.get('archive', {}).get('enabled') else 'off'}; pirten {pirten.mode} (max {pirten.max_attempts}); "
-            f"block subagents on match: {'on' if pirten.block_subagents else 'off'}")
+            f"block subagents on match: {'on' if pirten.block_subagents else 'off'}; "
+            f"launch mode: {handoff.launch_mode}, auto-launch: {handoff.auto_launch}, counts: {handoff.counts}")
 
 
 def _reset_state(state: SessionState, root: Path | None) -> None:
@@ -312,6 +315,24 @@ def _rule_command(state: SessionState, tokens: list[str]) -> str:
     raise CommandError("rule action must be add, list, edit, remove, or clear")
 
 
+def _launch_setting(tokens: list[str]) -> dict | None:
+    if tokens[:2] == ['handoff', 'auto-launch']:
+        if len(tokens) != 3 or tokens[2] not in ('auto', 'on', 'off'):
+            raise CommandError('usage: handoff auto-launch auto|on|off')
+        return {'auto_launch': tokens[2]}
+    if tokens[:2] == ['launch', 'mode']:
+        if len(tokens) != 3 or tokens[2] not in ('auto', 'paseo', 'native'):
+            raise CommandError('usage: launch mode auto|paseo|native')
+        return {'launch_mode': tokens[2]}
+    return None
+
+
+def _counts_mode(args: list[str]) -> str:
+    if len(args) != 1 or args[0] not in ('reply', 'hook'):
+        raise CommandError('usage: handoff counts reply|hook')
+    return args[0]
+
+
 def _default_command(tokens: list[str], root: Path | None) -> str:
     if not tokens:
         return _format_defaults(root)
@@ -322,7 +343,11 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
                                                 pirten=asdict(PirtenPolicy())), root)
         return "defaults reset"
     def change(value: dict) -> None:
-        if tokens[0] == 'recall':
+        if setting := _launch_setting(tokens):
+            value['handoff'].update(setting)
+        elif tokens[:2] == ['handoff', 'counts']:
+            value['handoff']['counts'] = _counts_mode(tokens[2:])
+        elif tokens[0] == 'recall':
             value.update(_recall_settings(tokens[1:]))
         elif tokens[0] == 'handoff':
             if len(tokens) != 3 or tokens[1] != 'model-prefix':
@@ -385,7 +410,7 @@ def _recall_settings(args: list[str]) -> dict:
     return {'recall': True, 'recall_mode': args[0]}
 
 
-def _handoff_status(state: SessionState, memory: Memory) -> str:
+def _handoff_status(state: SessionState, memory: Memory, root: Path) -> str:
     meta = memory.meta
     stats = memory.handoff_turn_stats()
     error = state.handoff.reserve_error()
@@ -407,6 +432,7 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
     lines = [
         f"handoff: {'on' if state.handoff.enabled else 'off'}",
         f"handoff mode: {state.handoff.mode}",
+        f"counts: {state.handoff.counts}",
         f"model prefix: {state.handoff.model_prefix or 'unset'}",
         f"model: {model or 'unknown'}",
         f"automatic match: {match}",
@@ -434,11 +460,14 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"pending tokens: {meta.get('handoff_pending_tokens', 'none')}",
         f"last hook: {meta.get('last_event', 'none')} {meta.get('last_event_at', '')}".rstrip(),
     ]
-    if report := pirten.last_summary(memory.session_db_path.parent.parent, state.session_id, meta):
+    if report := pirten.last_summary(root, state.session_id, meta):
         replies, updates = report['replies'], report['commentary']
         detail = ' (includes reminder)' if report.get('reminder') is True else ''
         lines.append(f"last stop: {report['users']} user{detail}, {replies + updates} assistant "
                      f"({replies} final, {updates} commentary)")
+        if 'requests' in report:
+            lines.append(f"last stop requests: {report['requests']} / {report['cutoff']} "
+                         f"(estimate, {report['cutoff'] - report['requests']} remaining)")
     if usage := meta.get('magpie_usage'):
         lines.append(f"Magpie: main {usage['main']}, children {usage['children']}, "
                      f"cancelled {usage['cancelled']}, guardian excluded {usage['guardian']}, "
@@ -454,6 +483,7 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         code = meta.get('handoff_error_code')
         error = handoff_error_message(code, meta.get('handoff_error_section'), include_code=True)
         lines.append(f"error: {error}")
+    lines.append(launcher.status(state, meta, root))
     return "\n".join(lines)
 
 
@@ -466,6 +496,10 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                             turn_id='' if prior else turn_id, restore=True)
 
     action = tokens[0].lower() if tokens else 'status'
+    if action == 'counts':
+        mode = _counts_mode(tokens[1:])
+        update_state(session_id, lambda state: setattr(state.handoff, 'counts', mode), root)
+        return f'counts: {mode}'
     if action == 'config':
         if len(tokens) < 3 or len(tokens[1:]) % 2:
             raise CommandError('usage: handoff config model-prefix PREFIX[,PREFIX...] token N turn N request N reserve-tokens N reserve-turns N reserve-requests N attempts N')
@@ -496,7 +530,7 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             if 'model_prefixes' in updated:
                 recheck_model(memory, state)
             save_state(state, root)
-            return _handoff_status(state, memory)
+            return _handoff_status(state, memory, root)
     if len(tokens) != 1 or action not in {'status', 'on', 'off', 'auto', 'now', 'show', 'reset'}:
         raise CommandError('usage: handoff status|config|on|off|auto|now|show|reset')
     # Use the same lock order as ordinary hooks. Sync, baseline and the returned
@@ -567,12 +601,12 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                     and not material['progress']):
                 return '当前交接周期暂无可用资料。请在产生新的会话内容后再次执行 :cs handoff show。'
             return render_deterministic_handoff(material)
-        return _handoff_status(state, memory)
+        return _handoff_status(state, memory, root)
 
 
 def execute_command(session_id: str, argline: str, root: Path | None = None, *,
                     cwd: Path | None = None, transcript_path: str | None = None,
-                    model: object = None, turn_id: str = '') -> str:
+                    model: object = None, turn_id: str = '', effort: object = None) -> str:
     try:
         tokens = shlex.split(argline, posix=True) if argline.strip() else ["status"]
     except ValueError as exc:
@@ -593,7 +627,13 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs recall on|off|auto|passive|deep|last|stats",
             ":cs fidelity on|off|status|recover — review this session after compaction or once on the next prompt",
             ":cs handoff status|config|on|off|auto|now|show|reset",
+            ":cs new [TASK] — start an independent session, optionally send TASK",
+            ":cs handoff launch — send the verified final handoff to a new session once",
+            ":cs [default] handoff auto-launch auto|on|off — match model prefixes, always or never",
+            ":cs [default] launch mode auto|paseo|native — auto tries Paseo first",
+            ":cs launch status|check — show launches or check local clients without starting a session",
             ":cs handoff status — check limits, remaining requests and the last reported message counts",
+            ":cs [default] handoff counts reply|hook — suggest an in-reply snapshot or use only the Stop notice",
             ":cs pirten status|logs|on|off|auto|config max N|config (subagents|block-subagents) on|off",
             ":cs default pirten auto|on|off|max N|(subagents|block-subagents) on|off",
             ":cs handoff auto — match any case-sensitive model prefix (off when unset)",
@@ -638,6 +678,24 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
         return _default_command(tokens[1:], root)
     if action == 'fidelity':
         return _fidelity_command(session_id, tokens[1:], root)
+    if action in ('new', 'launch') or (action == 'handoff' and tokens[1:2] in (['auto-launch'], ['launch'])):
+        root = root or session_controls_home()
+        setting = _launch_setting([action, *tokens[1:]])
+        if setting or (action == 'launch' and tokens[1:] in ([], ['status'])):
+            with locked_file(session_path(session_id, root)), journal(session_id, root) as memory:
+                state = load_state(session_id, root)
+                if setting:
+                    state.handoff = replace(state.handoff, **setting)
+                    save_state(state, root)
+                return launcher.status(state, memory.meta, root)
+        if (action == 'launch' and tokens[1:] != ['check']) or (action == 'handoff' and tokens[1:] != ['launch']):
+            raise CommandError('usage: new [TASK] | launch status|check|mode | handoff launch')
+        prompt = ' '.join(tokens[1:]) if action == 'new' else None
+        if prompt and (parse_command(prompt) is not None or prompt.strip().startswith('/')):
+            raise CommandError('new requires a task, not a client command')
+        return launcher.launch(session_id, root, cwd=cwd, transcript_path=transcript_path,
+                               model=model, effort=effort, turn_id=turn_id, prompt=prompt,
+                               probe=action == 'launch')
     if action == 'handoff':
         return _handoff_command(session_id, tokens[1:], root or session_controls_home(),
                                 cwd=cwd, transcript_path=transcript_path, model=model, turn_id=turn_id)

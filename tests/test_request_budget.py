@@ -216,6 +216,26 @@ class RequestBudgetTests(unittest.TestCase):
         self.assertIn('SESSION_HANDOFF', result['reason'])
         self.steer.assert_not_called()
 
+    def test_inline_footer_uses_shared_usage_at_stop_on_reminder_path(self):
+        self.route(1)
+        self.response(1)
+        context = self.event('UserPromptSubmit', prompt='second')['hookSpecificOutput']['additionalContext']
+        line = context.splitlines()[1]
+        self.assertNotIn('还剩', line)
+        self.write('event_msg', type='item_completed', thread_id='main',
+                   item=dict(type='UserMessage', content=[dict(text='second')]))
+        self.write('event_msg', type='item_completed', thread_id='main',
+                   item=dict(type='AgentMessage', content=[dict(text='final')]))
+        self.route(2, kind='collab_spawn')
+        self.route(3)
+        self.response(3)
+        answer = 'final\n' + line
+        self.assertEqual(self.event('Stop', last_assistant_message=answer),
+                         {'systemMessage': '本次回复结束时｜请求估算 3/90，距交接线还剩 87 次'})
+        self.assertEqual(self.event('Stop', last_assistant_message=answer), {})
+        self.assertIn('last stop requests: 3 / 90 (estimate, 87 remaining)', self.command('handoff status'))
+        self.steer.assert_not_called()
+
     def test_review_in_flight_is_retired_when_budget_promotes_stop_to_handoff(self):
         self.command('handoff config request 2 reserve-requests 1')
         self.assertEqual(self.event('Stop', last_assistant_message='initial'), {})

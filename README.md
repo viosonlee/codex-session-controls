@@ -16,6 +16,9 @@ Python 3.10+ and SQLite. The core hooks use the Python standard library.
 | Ask the agent to check this session’s history after each compaction | `:cs fidelity on` |
 | Queue one review of details already lost | `:cs fidelity recover` |
 | Preview a summary to copy into another session | `:cs handoff show` |
+| Start an independent session with the current model and reasoning effort | `:cs new` or `:cs new Check the latest build` |
+| Send the validated final handoff to a new session | `:cs handoff launch` |
+| Check the clients or see the last launch result | `:cs launch check` or `:cs launch status` |
 | Check local disk usage and the cleanup policy | `:cs storage status` |
 | Preview cleanup without changing files | `:cs storage clean --dry-run` |
 
@@ -34,12 +37,25 @@ python3 -m codex_session_controls.cli doctor
 
 1. Check for `missing hooks: none`. Keep this checkout and Python interpreter
    in place because the hooks use their absolute paths.
-2. Open Codex CLI, run `/hooks` and review the nine handlers before trusting them.
+2. Open Codex CLI, run `/hooks` and review the ten handlers before trusting them.
 3. In the **Codex prompt**, send `:cs help` on its own. A response starting
    with `[cs]` confirms that the hook intercepted the command locally.
 
 If Codex treats the command as a regular prompt, check [client compatibility and troubleshooting](docs/setup.md#troubleshooting).
 The [terminal commands](docs/setup.md#terminal-access) also work without prompt interception.
+
+### Start a new session
+
+Use `:cs new` for an empty session. Adding a task sends the first message.
+Launches use the same directory and inherit the model and reasoning effort
+when available. The default backend tries local Paseo first and falls back
+to native Codex only when Paseo is unavailable before creation.
+
+Automatic launch starts off. After setting a model prefix, send
+`:cs handoff auto-launch auto` to continue on matching models after a verified
+handoff. Use `:cs default handoff auto-launch auto` for future sessions.
+Switch either setting to `off` to keep launches manual. Sending a task or
+handoff may incur model charges. See [launch and recovery](docs/handoff.md#start-a-new-session).
 
 ### Model prefixes, one reminder and subagent blocking
 
@@ -49,18 +65,21 @@ case-sensitive model prefix list. It starts empty. For example, send
 and `demo-new` in new sessions. Use `:cs handoff config model-prefix demo`
 for this session. Provider names alone do not enable these features.
 
-- After the first question and its first completed answer, the hook can send
-  **one** reminder through the local client, “注意依照指令推进，有不明白的地方请询问用户”.
-  Progress updates, repeated Stop events and a second user input cannot
-  trigger another prompt. There is no target number of assistant messages.
+- After the first progress update or tool call, the hook can send **one**
+  reminder through the local client, “注意依照指令推进，有不明白的地方请询问用户”.
+  A second user input cancels the need for a reminder. For a direct answer,
+  `Stop` handles the check. After upgrading, rerun `install` and review
+  `PostModelRequest` in `/hooks` to check progress before a tool finishes.
 - Handoff and the [shared request cutoff](docs/handoff.md#how-usage-is-counted)
   take priority. Use `:cs handoff status` for estimates from configured Magpie providers and
   `:cs pirten status` or `:cs pirten logs` to inspect reminders.
-- With handoff monitoring on and below the cutoffs, supported clients show
-  [cumulative counts](docs/handoff.md#end-of-reply-counts) below the final reply.
-  The line splits assistant messages into final replies and progress updates
-  and includes the estimated request margin when available. Counting works
-  with reminders off and makes no model request.
+- With handoff monitoring on, Codex gets a short [counts line](docs/handoff.md#end-of-reply-counts)
+  to copy into ordinary replies. It shows the current turn and counts from
+  the last completed reply. The Stop notification reports the new request
+  estimate and remaining budget after the current reply finishes.
+  This uses some context and makes no extra model request. Use
+  `:cs handoff counts hook` to keep counts out of the answer and rely on
+  the client's Stop notification.
 - On matching models `PreToolUse` blocks delegation by default. Inspect new
   or changed handlers in `/hooks` after rerunning `install`. The reminder
   switch `:cs pirten off` and the delegation switch
