@@ -12,7 +12,7 @@ import sqlite3
 import stat
 import time
 
-from . import state
+from . import pirten, state
 from .archive import ARCHIVE_VERSION, archive_path
 from .history import source_uid_column
 from .history_access import readonly
@@ -140,6 +140,7 @@ def _owner(parts: tuple[str, ...]) -> str | None:
     parent = parts[:-1]
     if (parent == ('sessions',) and name.suffix in ('.json', '.sqlite3', '.retired')
             or parent == ('history', 'archives') and name.suffix == '.sqlite3'
+            or parent == ('pirten',) and name.suffix == '.json'
             or parent == ('diagnostics',) and name.suffix == '.json'
             or parent in (('handoffs',), ('handoffs', 'drafts')) and name.suffix == '.md'):
         return name.stem
@@ -167,6 +168,12 @@ def _scan(root: Path) -> tuple[dict[str, Session], int, int]:
             if stat.S_ISREG(info.st_mode):
                 total += info.st_size
             sid = _owner(parts)
+            if sid is not None and parts[:1] == ('pirten',):
+                try:
+                    review = pirten.read_log(path)
+                    sid = _id(review.get('parent_id'))
+                except _ERRORS:
+                    sid = None
             if sid is None:
                 continue
             try:
@@ -203,7 +210,7 @@ def _database(path: Path) -> None:
 
 
 def _directories(root: Path, sid: str) -> None:
-    for path in (root, root / 'sessions', root / 'history', root / 'history/archives',
+    for path in (root, root / 'sessions', root / 'history', root / 'history/archives', root / 'pirten',
                  root / 'handoffs', root / 'handoffs/drafts', root / 'handoffs/history',
                  root / 'handoffs/history' / sid):
         if os.path.lexists(path) and not stat.S_ISDIR(path.lstat().st_mode):
@@ -233,6 +240,11 @@ def _describe(item: Session, root: Path, policy: dict) -> None:
         meta = json.loads(row[0]) if row else {}
         if not isinstance(meta, dict):
             raise ValueError('invalid metadata')
+        for path in item.files:
+            if path.parent == root / 'pirten':
+                review = pirten.read_log(path)
+                if review.get('status') in pirten.PENDING_REVIEWS:
+                    item.reasons.append('pirten_pending')
         if meta.get('last_event') == 'SessionEnd' and not meta.get('storage_active'):
             stamp = meta.get('last_event_at')
             if not isinstance(stamp, str):
@@ -317,7 +329,7 @@ def _paths(item: Session, policy: dict) -> list[Path]:
     if item.expire:
         # Settings retain opt-outs and pinned rules. A small marker fences
         # off retired IDs and the recording interval even after a restart.
-        return [p for p in item.files if p.suffix in ('.sqlite3', '.md')]
+        return [p for p in item.files if p.suffix in ('.sqlite3', '.md') or p.parent.name == 'pirten']
     return item.versions[policy['versions']:]
 
 
@@ -371,6 +383,15 @@ def _guard(root: Path, item: Session) -> None:
     _check_sidecars(archive)
     for path in (base, base.with_suffix('.retired'), archive):
         if path not in item.files and os.path.lexists(path):
+            raise ValueError('session changed during maintenance')
+    for path in (root / 'pirten').glob('*.json'):
+        if path in item.files:
+            continue
+        try:
+            review = pirten.read_log(path)
+        except _ERRORS:
+            continue  # Unverified files are never part of an expiration plan.
+        if review.get('parent_id') == item.sid:
             raise ValueError('session changed during maintenance')
 
 
@@ -453,7 +474,10 @@ def _retire(root: Path, item: Session, paths: list[Path]) -> None:
 def _apply(root: Path, item: Session, paths: list[Path], trim: list[int], action: dict) -> None:
     base = session_path(item.sid, root)
     _directories(root, item.sid)
-    with locked_file(base):
+    with ExitStack() as stack:
+        stack.enter_context(locked_file(base))
+        if (root / 'pirten').exists():
+            stack.enter_context(locked_file(root / 'pirten' / 'reviews'))
         _guard(root, item)
         if item.expire:
             _retire(root, item, paths)

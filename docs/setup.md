@@ -41,13 +41,13 @@ the next hook invocation.
 ## Install from a wheel
 
 Use this alternative if you already have a release wheel. For example, with
-the [0.5.0 wheel](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.5.0)
+the [0.6.0 wheel](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.6.0)
 in the current directory on a POSIX system, run the following
 in a directory **outside the source checkout**.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install ./codex_session_controls-0.5.0-py3-none-any.whl
+.venv/bin/python -m pip install ./codex_session_controls-0.6.0-py3-none-any.whl
 .venv/bin/codex-session-controls install
 .venv/bin/codex-session-controls doctor
 ```
@@ -62,14 +62,16 @@ before trying a command from the development branch.
 Run `/hooks` in Codex CLI to review the definitions and trust the ones you
 intend to run. Check again when a definition changes. The official
 [Codex hooks guide](https://learn.chatgpt.com/docs/hooks) describes trust and
-lifecycle events. The project registers these seven handlers.
+lifecycle events. The project registers these nine handlers.
 
 | Event | What this tool does |
 | --- | --- |
 | `SessionStart` | Initializes settings and can restore excerpts on resume or compaction. |
 | `UserPromptSubmit` | Handles `:cs` commands locally or adds rules and relevant excerpts to an ordinary prompt. |
 | `PostToolUse` | Checks usage during a long turn and can save a draft or issue a wrap-up notice. |
-| `Stop` | Records the reply and can request or validate a handoff. |
+| `PreToolUse` | Blocks subagent delegation on matching models when the block is enabled. |
+| `Stop` | Records the answer, checks handoff first and evaluates the one-time input reminder. |
+| `SubagentStop` | Checks a direct child for an optional follow-up only when delegation is allowed. |
 | `PreCompact` | Saves a checkpoint before native compaction when recording is active. |
 | `Interrupt` | Attempts to save a recovery draft when a handoff is active. |
 | `SessionEnd` | Attempts a final recovery checkpoint if there is work to preserve. |
@@ -78,7 +80,101 @@ Send `:cs help` **by itself** in a Codex prompt. The hook returns a local
 message prefixed with `[cs]`. Only intercepted commands skip the model turn.
 A normal prompt exercises the recording path. After a normal reply,
 `:cs doctor` can show observed events for that session. A successful help
-response alone does not test the remaining six handlers.
+response alone does not test the remaining eight handlers.
+
+<a id="pirten-reviews"></a>
+
+## Shared model prefixes and the input reminder
+
+Rerun `install` after upgrading. Review `PreToolUse` and `SubagentStop` in
+`/hooks`. Registration alone cannot establish trust. Inspect existing
+prefixes on upgrade because all three automatic features now use
+`handoff.model_prefixes`. The built-in list is empty.
+
+- Set `:cs default handoff model-prefix demo` for new sessions or
+  `:cs handoff config model-prefix demo` for the current one. The match
+  checks the start of the model name, including case. The example matches
+  `demo`, `demo-east/model` and `demo-new`. It skips `Demo` and
+  `other/demo` even when the provider is named `demo`.
+- Use any [valid prefix list](handoff.md#automatic-mode). An empty list
+  disables all three automatic actions. An explicit handoff override
+  remains in force until `:cs handoff auto`.
+- Inspect `:cs pirten status` for the prefix and switches, `:cs pirten logs`
+  for attempts and `:cs handoff status` for the model and shared request
+  estimate. The optional [Magpie provider list](handoff.md#how-usage-is-counted)
+  is a separate local setting. See the [command reference](commands.md#input-reminders-and-subagents).
+
+### Sending one reminder
+
+After the first question and its first completed answer, `Stop` can send
+one prompt if the thread still has only one user input.
+
+> 注意依照指令推进，有不明白的地方请询问用户
+
+The hook waits for the input to appear and for an answer after that input.
+Commentary, duplicate callbacks and earlier answers cannot satisfy the wait.
+Two inputs rule out a reminder, regardless of the assistant message count.
+The hook never requests more replies to reach a message count.
+
+Checkpoints and handoff run first. A pending handoff or the
+[shared request cutoff](handoff.md#how-usage-is-counted) suppresses further
+prompts. `Interrupt` and `SessionEnd` cancel pending work. A prompt can
+consume additional model requests.
+
+On local Paseo, the hook verifies the running agent's Codex thread in
+`PASEO_HOME` before calling `paseo send --behavior steer --no-wait`.
+For a local Codex app-server, install the optional `websockets>=12` dependency
+in the hook interpreter. The wheel provides the `pirten` extra. The server
+must own the running thread and accept `turn/steer` for its expected turn ID.
+A client using a private stdio server may have no available steering channel.
+
+Missing evidence or delivery problems release the turn. The log can report
+`no_socket`, `no_websockets` or `unavailable` before any prompt is sent.
+Only a new completed answer can allow another check after those failures.
+A timeout or uncertain acknowledgement does not trigger a resend.
+
+### Subagent policy
+
+On a match, `PreToolUse` checks the calling model and denies creating,
+resuming, messaging or assigning work to subagents. The model requested
+for a child cannot change this decision. The matcher covers `Agent`, bare
+function names and dotted or flattened forms such as
+`collaboration.spawn_agent` and `collaborationspawn_agent`. Listing, waiting,
+interrupting and closing remain available. This requires a trusted hook
+and a client that sends the event. See the [Codex hooks guide](https://learn.chatgpt.com/docs/hooks)
+and the [reported namespace behavior](https://github.com/openai/codex/issues/57539).
+
+With `:cs pirten config block-subagents off`, a direct child's optional
+follow-up is controlled by `:cs pirten config subagents on|off`. If enabled,
+`SubagentStop` can queue a second assignment for a matching child with one
+input. After two parent inputs, the matching parent can receive a Stop
+instruction to call `followup_task` on that same child and wait. This
+depends on the parent retaining access to the child. Blocking delegation
+takes precedence over that setting and suppresses queued assignments.
+
+### Limits and logs
+
+- Set `CODEX_SESSION_CONTROLS_PIRTEN=0` or create `pirten.off` in the data
+  directory shown by `:cs doctor` to disable reminders and child follow-ups.
+  These switches leave subagent blocking and automatic handoff unchanged.
+- `CODEX_SESSION_CONTROLS_PIRTEN_MAX` can lower the per-thread ceiling of
+  16 attempts. A reservation counts even if delivery fails. The ceiling
+  never causes another prompt.
+- `CODEX_SESSION_CONTROLS_PIRTEN_REQUIRE_EVIDENCE` defaults to `0`. Setting
+  it to `1` stops further attempts after two without fresh task input or
+  tool results. The hook's own prompts do not count as fresh evidence.
+
+`pirten/<thread-id>.json` stores counts, message digests, attempts and
+outcomes. `delivery_pending` covers delivery and waiting for a reply.
+`waiting`, `parent_requested`, `awaiting_child` and `requested` track child
+assignments. `passed` means no more input is needed locally. `cancelled`,
+`no_progress` and `limit` describe other stopping conditions.
+
+The counter uses thread-owned `UserMessage` and `AgentMessage` completions
+and supports older message records. It separates commentary from final
+answers and filters inherited history, environment text, hook prompts,
+reasoning and duplicate representations. Parent assignments count toward
+a direct child's inputs. The local estimate cannot confirm provider billing.
 
 ## Terminal access
 

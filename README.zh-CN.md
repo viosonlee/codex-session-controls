@@ -3,7 +3,7 @@
 [English](README.md) · **简体中文**　|　[安装排障](docs/setup.md) · [命令速查](docs/commands.md) · [自动交接](docs/handoff.md) · [历史查询](docs/history.md) · [更新记录](CHANGELOG.md)
 
 在 Codex 里查看会话还剩多少预算，找回之前执行过的命令和结果，把未完成的任务交给新会话。
-工具通过本地 Hook 工作，使用 Python 3.10 及以上版本和 SQLite，运行时无需第三方 Python 包。
+工具通过本地 Hook 工作，使用 Python 3.10 及以上版本和 SQLite，核心功能只使用 Python 标准库。
 
 | 想做什么 | 在 Codex 输入框中发送 |
 | --- | --- |
@@ -32,12 +32,25 @@ python3 -m codex_session_controls.cli doctor
 ```
 
 1. 确认诊断结果包含 `missing hooks: none`。Hook 使用绝对路径，安装后请保留项目目录和 Python 解释器。
-2. 打开 Codex CLI，输入 `/hooks`，逐项查看并信任这 7 个 Hook。
+2. 打开 Codex CLI，输入 `/hooks`，逐项审核这 9 个 Hook，只信任你要启用的定义。
 3. 在 **Codex 对话输入框**中单独发送 `:cs help`。返回内容以 `[cs]` 开头，就说明本地拦截成功。
 
 `:cs` 命令成功被拦截时，无需发起模型请求。桌面应用和 IDE 能否使用这些命令，取决于当前会话是否执行本地 `UserPromptSubmit` Hook 并展示结果。项目尚未逐一实测这些客户端。若模型直接回答了命令，请先看[排障指南](docs/setup.md#troubleshooting)。
 
-[0.5.0 版](CHANGELOG.md#050) 新增压缩后的恢复清单、存储空间统计和清理预览。自动核对历史和自动清理默认关闭。
+[0.6.0 版](CHANGELOG.md#060) 新增一次性提示、子代理限制和可选的 Magpie 共享用量估算。升级后请核对已有的模型前缀，重新运行安装命令，并在 `/hooks` 审核新增的 Hook。
+
+### 模型前缀、一次性提示和子代理限制
+
+自动交接、补充用户输入和禁止子代理共用 `handoff.model_prefixes`。内置列表为空，可自行设置。
+例如，发送 `:cs default handoff model-prefix demo` 设置新会话，或用 `:cs handoff config model-prefix demo` 设置当前会话。
+模型名以小写 `demo` 开头就匹配，包括 `demo-east/model` 和 `demo-new`。仅供应商名称相同不会触发。
+
+- **只补一次。** 用户第一次提问、助手首次正式答完后，若仍只有一条用户输入，插件会尝试通过本机客户端发送「注意依照指令推进，有不明白的地方请询问用户」。进度消息、重复回调和已有两条输入都不会触发补发。助手消息数量没有达标要求。
+- **交接优先。** 达到共享请求触发点或交接已经开始时，暂停补充输入。用 `:cs handoff status` 查看 Magpie 共享用量估算。
+- **匹配时默认禁止派发子代理。** 升级后重新执行安装命令，在 `/hooks` 中审核 `PreToolUse` 和 `SubagentStop`。前者负责拦截派发，后者仅在允许子代理且启用子代理补充任务时工作。等待、查看和停止已有代理仍可用。
+- `:cs pirten off` 关闭当前会话的输入补全。`:cs pirten config block-subagents off` 单独解除子代理限制。用 `:cs pirten status` 查看开关，`:cs pirten logs` 查看记录。
+
+发送提示可能增加费用。客户端需支持本机 Paseo 或可接收输入的 Codex app-server。未能确认送达时不会反复发送。每线程尝试上限仍为 16，`CODEX_SESSION_CONTROLS_PIRTEN_REQUIRE_EVIDENCE` 默认值为 `0`。详见[配置和日志](docs/setup.md#pirten-reviews)。
 
 ## 从一次任务开始
 
@@ -91,6 +104,8 @@ automatic match: no
 | 估算模型请求次数 | 100 | 10 | 90 |
 
 任何一项达到触发点后，工具会在下一个符合条件的回复结束时请求交接。一次对话可能产生多次模型请求，本地计数与服务端可能不同。
+
+Magpie 统计默认关闭。需要时在插件数据目录中新建 `magpie.json`，用 `{"providers":["demo-east","demo-west"]}` 这样的格式填写实际共享额度的渠道名。名单独立于模型前缀，仅保存在本机。启用后，插件按共享会话 ID 统计本机 `~/.config/magpie/usage.jsonl` 的请求。主线程与网关记录去重，另计共享额度的子代理请求和上游已返回成功的取消请求。自动审批（Guardian）单列，暂不计入。用 `:cs handoff status` 查看明细。没有网关数据时沿用本地线程估算，设置 `CODEX_SESSION_CONTROLS_MAGPIE_USAGE=0` 可关闭网关日志读取。详见[请求统计](docs/handoff.md#how-usage-is-counted)。
 
 - `:cs handoff on` 和 `:cs handoff off` 手动固定当前会话的开关。`:cs handoff auto` 恢复按模型名判断。
 - `:cs handoff now` 排队请求一次交接。先让 Codex 完成下一次正常回复，再核对生成的 `SESSION_HANDOFF`，手动复制到新会话。

@@ -167,6 +167,37 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(uninstall(home)[1])
             self.assertEqual(json.loads(path.read_text()), remaining)
 
+    def test_install_keeps_model_prefixes_and_gateway_settings_local(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / "session-controls"
+            install(home)
+            self.assertFalse(root.exists())
+            self.assertEqual(load_state("clean", root).handoff.model_prefixes, [])
+            execute_command("clean", "default handoff model-prefix local-only/", root)
+            (root / "magpie.json").write_text('{"providers":["local-only"]}')
+            settings = {p: p.read_bytes() for p in (root / "defaults.json", root / "magpie.json")}
+            uninstall(home)
+            install(home)
+            self.assertEqual(settings, {p: p.read_bytes() for p in settings})
+            self.assertEqual(load_state("new", root).handoff.model_prefixes, ["local-only/"])
+
+    def test_install_upgrades_only_the_previous_managed_matcher(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = home / "hooks.json"
+            old = (r"^(?:Agent|(?:collaboration\.)?(?:spawn_agent|spawn_agents_on_csv|"
+                   r"resume_agent|followup_task|send_input|send_message))$")
+            ours = {"type": "command", "command": hook_command()}
+            other = {"matcher": old, "hooks": [{"type": "command", "command": "other"}]}
+            path.write_text(json.dumps({"hooks": {"PreToolUse": [other, {"matcher": old, "hooks": [ours]}]}}))
+            self.assertTrue(install(home)[1])
+            groups = json.loads(path.read_text())["hooks"]["PreToolUse"]
+            self.assertEqual(groups[0], other)
+            self.assertEqual(len(groups), 2)
+            self.assertRegex("collaborationspawn_agent", groups[1]["matcher"])
+            self.assertFalse(install(home)[1])
+
     def test_install_merges_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -177,6 +208,14 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(first_path, path)
             data = json.loads(path.read_text())
             self.assertEqual(data["description"], "keep me")
+            matcher = data["hooks"]["PreToolUse"][0]["matcher"]
+            self.assertRegex("spawn_agent", matcher)
+            self.assertRegex("collaboration.spawn_agent", matcher)
+            self.assertRegex("collaborationspawn_agent", matcher)
+            self.assertRegex("multi_agent_v1send_input", matcher)
+            self.assertNotRegex("collaborationstop_agent", matcher)
+            self.assertNotRegex("Bash", matcher)
+            self.assertNotRegex("mcp__external__spawn_agent", matcher)
             self.assertEqual(len(data["hooks"]["UserPromptSubmit"]), 1)
             command = data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
             self.assertTrue(command.endswith("codex_session_controls/hook.py"))

@@ -14,7 +14,7 @@ from .history import History, Record
 from .handoff import observe_handoff_tokens
 from .memory import Memory, journal
 from .redaction import redact
-from .state import HandoffPolicy, codex_home, load_state
+from .state import HandoffPolicy, codex_home, load_state, matching_model_prefixes
 
 
 def find_rollout(session_id: str) -> Path | None:
@@ -258,7 +258,7 @@ def _entries(stream: BinaryIO, cursor: dict, session_id: str, *, model_only: boo
 def _model_identity(value: object, prefixes: list[str]) -> tuple[str, list[str]] | None:
     """Match before masking. Return only the safe name and configured matches."""
     if isinstance(value, str) and value.isprintable() and value.strip():
-        return redact(value), [p for p in prefixes if value.startswith(p)]
+        return redact(value), matching_model_prefixes(value, prefixes)
     return None
 
 
@@ -558,7 +558,7 @@ def sync_usage(memory: Memory, path: str | Path | None, handoff: HandoffPolicy |
 
 
 def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bool = False,
-         handoff: HandoffPolicy | None = None) -> None:
+         handoff: HandoffPolicy | None = None, meter_reviews: bool = False) -> None:
     if not path or not Path(path).is_file():
         return
     db_path = getattr(memory, 'session_db_path', None)
@@ -573,7 +573,7 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
         identity = f'{stat.st_dev}:{stat.st_ino}'
         cursor = _cursor(memory, stream, Path(path), stat.st_size, identity)
         if paused:
-            sync_usage(memory, path, handoff, session_id=session_id)
+            sync_usage(memory, path, handoff, session_id=session_id, enabling=meter_reviews)
             cursor.pop('history_generation', None)
             cursor.pop('prefix', None)
             cursor['offset'] = stat.st_size
@@ -601,17 +601,24 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
         def save_message(record: Record, role: str, body: str, turn: str) -> None:
             timestamp = record.entry.get('timestamp')
             payload = record.entry['payload']
+            review_turns = memory.meta.get('pirten_review_turns', {})
+            review_hashes = review_turns.get(turn, {}) if turn else {}
+            review_input = role == 'user' and turn in review_turns and (
+                sha256(body.encode()).hexdigest() in review_hashes or body.lstrip().startswith('<hook_prompt'))
+            if role == 'user' and not review_input:
+                review_turns.pop(turn, None)
+            label = 'pirten_review' if review_input or role == 'assistant' and turn in review_turns else ''
             legacy_body = None
             if (role == 'assistant' and payload['type'] == 'message'
                     and len(payload['content']) > 1 and memory.meta['legacy_message_boundary']):
                 legacy_body = _content_text(payload, payload['content'], '\n')
             key = memory.add(role, body, turn, timestamp if isinstance(timestamp, str) else '',
-                             return_existing=history is not None, legacy_body=legacy_body)
+                             label=label, return_existing=history is not None, legacy_body=legacy_body)
             if history and key is not None:
                 history.message(record, turn, role, body, key)
 
         pending = None
-        for record in _metered_entries(memory, stream, cursor, session_id, handoff):
+        for record in _metered_entries(memory, stream, cursor, session_id, handoff, enabling=meter_reviews):
             entry = record.entry
             timestamp = entry.get('timestamp')
             if (record.offset < cursor.get('resume_limit', 0)
@@ -638,6 +645,7 @@ def sync(memory: Memory, path: str | Path | None, session_id: str, *, paused: bo
                     history.attempt = cursor['history_attempt'] = record.end_offset
             if kind == 'task_complete':
                 memory.mark_turn_completed(payload.get('turn_id') or cursor.get('turn'))
+                memory.meta.get('pirten_review_turns', {}).pop(payload.get('turn_id') or cursor.get('turn'), None)
                 cursor['turn'] = ''
             if kind == 'token_count' and record.end_offset > observed:
                 _update_usage(memory, payload.get('info'), handoff)

@@ -4,7 +4,7 @@
 
 Keep track of a long Codex session, find the command that failed, and carry the
 next step into a fresh conversation. Codex Session Controls uses local hooks,
-Python 3.10+ and SQLite. It needs no third-party Python packages at runtime.
+Python 3.10+ and SQLite. The core hooks use the Python standard library.
 
 | What you want to do | Type in Codex |
 | --- | --- |
@@ -33,12 +33,35 @@ python3 -m codex_session_controls.cli doctor
 
 1. Check for `missing hooks: none`. Keep this checkout and Python interpreter
    in place because the hooks use their absolute paths.
-2. Open Codex CLI, run `/hooks` and review the seven handlers before trusting them.
+2. Open Codex CLI, run `/hooks` and review the nine handlers before trusting them.
 3. In the **Codex prompt**, send `:cs help` on its own. A response starting
    with `[cs]` confirms that the hook intercepted the command locally.
 
 If Codex treats the command as a regular prompt, check [client compatibility and troubleshooting](docs/setup.md#troubleshooting).
 The [terminal commands](docs/setup.md#terminal-access) also work without prompt interception.
+
+### Model prefixes, one reminder and subagent blocking
+
+Automatic handoff, the input reminder and subagent blocking share one
+case-sensitive model prefix list. It starts empty. For example, send
+`:cs default handoff model-prefix demo` to match `demo`, `demo-east/model`
+and `demo-new` in new sessions. Use `:cs handoff config model-prefix demo`
+for this session. Provider names alone do not enable these features.
+
+- After the first question and its first completed answer, the hook can send
+  **one** reminder through the local client, “注意依照指令推进，有不明白的地方请询问用户”.
+  Progress updates, repeated Stop events and a second user input cannot
+  trigger another prompt. There is no target number of assistant messages.
+- Handoff and the [shared request cutoff](docs/handoff.md#how-usage-is-counted)
+  take priority. Use `:cs handoff status` for estimates from configured Magpie providers and
+  `:cs pirten status` or `:cs pirten logs` to inspect reminders.
+- On matching models `PreToolUse` blocks delegation by default. Inspect new
+  or changed handlers in `/hooks` after rerunning `install`. The reminder
+  switch `:cs pirten off` and the delegation switch
+  `:cs pirten config block-subagents off` work independently.
+
+See [configuration, client requirements and logs](docs/setup.md#pirten-reviews)
+for delivery limits and the per-thread ceiling of 16 attempts.
 
 ## A first session
 
@@ -63,9 +86,9 @@ model: demo-large
 automatic match: no
 ```
 
-[Version 0.5.0](CHANGELOG.md#050) adds recovery checklists after compaction
-and tools to inspect and clean up local storage. Automatic reviews and
-automatic cleanup both start off.
+[Version 0.6.0](CHANGELOG.md#060) adds one-time reminders, delegation
+controls and optional Magpie accounting. Review your existing model
+prefixes on upgrade. Fresh installs include no local settings.
 
 ## Defaults and controls
 

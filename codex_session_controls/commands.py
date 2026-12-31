@@ -6,7 +6,7 @@ import re
 import json
 import shlex
 from pathlib import Path
-from . import memory_commands
+from . import memory_commands, pirten, request_budget
 from .handoff import (clear_handoff_checkpoints, clear_handoff_error, handoff_error_message,
                       has_handoff_draft, read_handoff, render_deterministic_handoff)
 from .lifecycle import apply_handoff_model
@@ -17,6 +17,7 @@ from .state import (
     DEFAULT_RULE_LIMIT,
     Compression,
     HandoffPolicy,
+    PirtenPolicy,
     Rule,
     SessionState,
     load_defaults,
@@ -169,6 +170,7 @@ def format_status(state: SessionState, *, prefix: str = "") -> str:
         f"{prefix}recall: {state.recall_mode if state.recall else 'off'}; scope: {state.scope}",
         f"{prefix}{_fidelity_status(state)}",
         f"{prefix}archive: {'on' if state.archive.enabled else 'off'}",
+        f"{prefix}pirten: {state.pirten.mode}; max attempts: {state.pirten.max_attempts}; block subagents on match: {'on' if state.pirten.block_subagents else 'off'}",
         f"{prefix}handoff: {'on' if state.handoff.enabled else 'off'}; token threshold: {state.handoff.token_threshold}; turn threshold: {state.handoff.turn_threshold}",
         f"{prefix}handoff mode: {state.handoff.mode} (model prefix: {state.handoff.model_prefix or 'unset'})",
         f"{prefix}handoff reserve: {state.handoff.reserve_tokens} tokens; {state.handoff.reserve_turns} turns",
@@ -186,12 +188,14 @@ def _format_defaults(root: Path | None) -> str:
     raw = load_defaults(root)
     compression = Compression(**raw["compression"])
     handoff = HandoffPolicy(**raw.get("handoff", {}))
+    pirten = PirtenPolicy.from_dict(raw.get('pirten'))
     selection = f"auto (model prefix: {handoff.model_prefix or 'unset'})" if handoff.mode == 'auto' else (
         'on' if handoff.enabled else 'off')
     return (f"defaults: snapshots {_format_compression(compression)}; recall "
             f"{raw['recall_mode'] if raw['recall'] else 'off'}; handoff "
             f"{selection} ({handoff.token_threshold} tokens/{handoff.turn_threshold} turns); archive "
-            f"{'on' if raw.get('archive', {}).get('enabled') else 'off'}")
+            f"{'on' if raw.get('archive', {}).get('enabled') else 'off'}; pirten {pirten.mode} (max {pirten.max_attempts}); "
+            f"block subagents on match: {'on' if pirten.block_subagents else 'off'}")
 
 
 def _reset_state(state: SessionState, root: Path | None) -> None:
@@ -204,6 +208,64 @@ def _reset_state(state: SessionState, root: Path | None) -> None:
     state.rules = []
     state.handoff = HandoffPolicy(**raw.get('handoff', {}))
     state.archive = ArchivePolicy(**raw.get('archive', {}))
+    state.pirten = PirtenPolicy.from_dict(raw.get('pirten'))
+
+
+def _pirten_status(session_id: str, root: Path, *, logs: bool = False) -> str:
+    state = load_state(session_id, root)
+    policy = state.pirten
+    limit = policy.limit(root)
+    lines = [f"pirten mode: {policy.mode}", f"shared model prefix: {state.handoff.model_prefix or 'unset'}",
+             f"block subagents on match: {'on' if policy.block_subagents else 'off'}",
+             f"max attempts: {policy.max_attempts}",
+             f"effective limit: {limit}",
+             f"child follow-ups if allowed: {'on' if policy.include_subagents else 'off'}"]
+    path = root / 'pirten' / f'{session_id}.json'
+    if not path.is_file():
+        return '\n'.join([*lines, 'review state: idle'])
+    try:
+        log = pirten.read_log(path)
+        used = int(log.get('attempted', len(log['attempts'])))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return '\n'.join([*lines, 'review state: unavailable'])
+    lines.extend((f"session: {session_id}", f"last channel: {log.get('channel', 'unknown')}",
+                  f"review state: {log.get('status', 'unknown')}",
+                  f"messages: {log.get('users', 0)} user, {log.get('assistants', 0)} assistant "
+                  f"({log.get('commentary', 0)} commentary, {log.get('parent_instructions', 0)} parent tasks)",
+                  f"attempts: {used}/{limit}, remaining: {max(0, limit - used)}"))
+    for entry in (log['attempts'][-16:] if logs else log['attempts'][-1:]):
+        outcome = entry.get('error') or entry.get('transport') or entry.get('action')
+        lines.append(f"#{entry.get('number', '?')} {entry.get('at', '')} "
+                     f"before={entry.get('users', '?')}/{entry.get('assistants', '?')} "
+                     f"{entry.get('action', '?')} ({outcome})")
+    return '\n'.join(lines)
+
+
+def _pirten_command(session_id: str, args: list[str], root: Path) -> str:
+    action = args[0].lower() if args else 'status'
+    if action in ('status', 'logs') and len(args) <= 1:
+        return _pirten_status(session_id, root, logs=action == 'logs')
+    if action not in ('on', 'off', 'auto', 'config'):
+        raise CommandError('usage: pirten status|logs|on|off|auto|config max N|config (subagents|block-subagents) on|off')
+
+    def change(state: SessionState) -> None:
+        if action in ('on', 'off', 'auto') and len(args) == 1:
+            state.pirten.mode = action
+        elif action == 'config' and len(args) == 3 and args[1] == 'max':
+            state.pirten.max_attempts = _integer(args[2], 'max attempts', 0, 16)
+        elif action == 'config' and len(args) == 3 and args[1] == 'subagents' and args[2] in ('on', 'off'):
+            state.pirten.include_subagents = args[2] == 'on'
+        elif action == 'config' and len(args) == 3 and args[1] == 'block-subagents' and args[2] in ('on', 'off'):
+            state.pirten.block_subagents = args[2] == 'on'
+        else:
+            raise CommandError('usage: pirten status|logs|on|off|auto|config max N|config (subagents|block-subagents) on|off')
+
+    update_state(session_id, change, root)
+    if action == 'off' or args[1:] == ['max', '0']:
+        pirten.cancel(dict(session_id=session_id, hook_event_name='SessionEnd'), root)
+    elif args[1:] in (['subagents', 'off'], ['block-subagents', 'on']):
+        pirten.cancel(dict(session_id=session_id, hook_event_name='SessionEnd', children_only=True), root)
+    return _pirten_status(session_id, root)
 
 
 def _rule_command(state: SessionState, tokens: list[str]) -> str:
@@ -256,7 +318,8 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
     if tokens[0].lower() == "reset":
         save_defaults(lambda value: value.update(compression=asdict(Compression()), recall=True,
                                                 recall_mode='auto', handoff=asdict(HandoffPolicy()),
-                                                archive=asdict(ArchivePolicy())), root)
+                                                archive=asdict(ArchivePolicy()),
+                                                pirten=asdict(PirtenPolicy())), root)
         return "defaults reset"
     def change(value: dict) -> None:
         if tokens[0] == 'recall':
@@ -265,6 +328,19 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
             if len(tokens) != 3 or tokens[1] != 'model-prefix':
                 raise CommandError('usage: default handoff model-prefix PREFIX[,PREFIX...] (use "" to clear)')
             value['handoff'].update(mode='auto', enabled=False, model_prefixes=_model_prefixes(tokens[2]))
+        elif tokens[0] == 'pirten':
+            current = PirtenPolicy.from_dict(value.get('pirten'))
+            if len(tokens) == 2 and tokens[1] in ('auto', 'on', 'off'):
+                current.mode = tokens[1]
+            elif len(tokens) == 3 and tokens[1] == 'max':
+                current.max_attempts = _integer(tokens[2], 'max attempts', 0, 16)
+            elif len(tokens) == 3 and tokens[1] == 'subagents' and tokens[2] in ('on', 'off'):
+                current.include_subagents = tokens[2] == 'on'
+            elif len(tokens) == 3 and tokens[1] == 'block-subagents' and tokens[2] in ('on', 'off'):
+                current.block_subagents = tokens[2] == 'on'
+            else:
+                raise CommandError('usage: default pirten auto|on|off|max N|(subagents|block-subagents) on|off')
+            value['pirten'] = asdict(current)
         else:
             current = Compression(**value['compression'])
             policy = ['replies', *tokens[1:]] if tokens[0] == 'on' else tokens
@@ -317,7 +393,10 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
     token_cutoff = state.handoff.token_cutoff(meta.get('last_context_window')) if not error else None
     turn_cutoff = state.handoff.turn_cutoff if not error else None
     request_cutoff = state.handoff.request_cutoff if not error else None
-    requests = meta.get('model_requests')
+    if state.handoff.enabled or meta.get('handoff_state') == 'armed':
+        request_budget.refresh(memory, state.session_id)
+    requests = request_budget.estimate(meta)
+    source = 'Magpie + rollout' if meta.get('magpie_usage') else meta.get('request_source', 'no usage records')
     request_remaining = max(0, request_cutoff - requests) if request_cutoff and requests is not None else 'unknown'
     remaining = max(0, token_cutoff - used) if token_cutoff and isinstance(used, int) else 'unknown'
     if 'handoff_pending_tokens' in meta:
@@ -343,7 +422,7 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"request threshold: {state.handoff.request_threshold}",
         f"reserve requests: {state.handoff.reserve_requests}",
         f"model requests: {requests if requests is not None else 'unknown'} / {request_cutoff or 'invalid'} "
-        f"(estimate, {meta.get('request_source', 'no usage records')})",
+        f"(estimate, {source})",
         f"requests remaining: {request_remaining}",
         f"tokens used: {used if isinstance(used, int) else 'unknown'}",
         f"token cutoff: {token_cutoff or 'invalid'}",
@@ -355,6 +434,10 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"pending tokens: {meta.get('handoff_pending_tokens', 'none')}",
         f"last hook: {meta.get('last_event', 'none')} {meta.get('last_event_at', '')}".rstrip(),
     ]
+    if usage := meta.get('magpie_usage'):
+        lines.append(f"Magpie: main {usage['main']}, children {usage['children']}, "
+                     f"cancelled {usage['cancelled']}, guardian excluded {usage['guardian']}, "
+                     f"rollout {meta.get('model_requests', 0)}, overlap {usage['overlap']}")
     if not output:
         if has_handoff_draft(meta):
             lines.append(f"draft: {meta['handoff_draft_path']} ({meta['handoff_draft_event']} {meta['handoff_draft_at']})")
@@ -451,7 +534,8 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
             meta.pop('handoff_pending_tokens', None)
             # A local reset cannot replenish a provider's session allowance.
             # Avoid re-triggering before a new response arrives.
-            meta['request_reset_at'] = meta.get('model_requests', 0)
+            request_budget.refresh(memory, session_id)
+            meta['request_reset_at'] = request_budget.estimate(meta) or 0
             total, _ = memory.turn_stats()
             memory.reset_handoff_material()
             for key in ('handoff_trigger', 'handoff_snapshot_id', 'handoff_requested_turn',
@@ -504,6 +588,8 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs recall on|off|auto|passive|deep|last|stats",
             ":cs fidelity on|off|status|recover — review this session after compaction or once on the next prompt",
             ":cs handoff status|config|on|off|auto|now|show|reset",
+            ":cs pirten status|logs|on|off|auto|config max N|config (subagents|block-subagents) on|off",
+            ":cs default pirten auto|on|off|max N|(subagents|block-subagents) on|off",
             ":cs handoff auto — match any case-sensitive model prefix (off when unset)",
             ':cs handoff config model-prefix PREFIX[,PREFIX...] — replace this session’s list, use "" to clear',
             ':cs default handoff model-prefix PREFIX[,PREFIX...] — set new session defaults, use "" to clear',
@@ -549,6 +635,8 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
     if action == 'handoff':
         return _handoff_command(session_id, tokens[1:], root or session_controls_home(),
                                 cwd=cwd, transcript_path=transcript_path, model=model, turn_id=turn_id)
+    if action == 'pirten':
+        return _pirten_command(session_id, tokens[1:], root or session_controls_home())
     if action == "update":
         if len(tokens) > 2 or (len(tokens) == 2 and tokens[1] != "--check"):
             raise CommandError("usage: :cs update [--check]")

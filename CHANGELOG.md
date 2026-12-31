@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 0.6.0
+
+### Upgrade
+
+Update your checkout or install the 0.6.0 wheel. Rerun `install` with
+the same interpreter. Review `PreToolUse` and `SubagentStop` in `/hooks`,
+then run `:cs doctor` and `:cs pirten status`. Check existing model prefixes
+before upgrading because they now also control reminders and delegation.
+
+Fresh installations start with no model prefixes or Magpie providers.
+Keep machine-specific settings in the local data directory. See the
+[setup guide](https://github.com/viosonlee/codex-session-controls/blob/v0.6.0/docs/setup.md#pirten-reviews).
+
+### Changes
+
+- Automatic handoff, the input reminder and subagent blocking now use the
+  same configurable, case-sensitive model prefixes.
+- The first completed answer can trigger one reminder if the thread still
+  has only one input. Removed continuations based on assistant message counts.
+  Shared Magpie request estimates and handoff take priority.
+- Block delegation by default for matching models, including flattened
+  Codex tool names. Waiting for or stopping an existing agent stays available.
+- Added optional [shared request estimates](https://github.com/viosonlee/codex-session-controls/blob/v0.6.0/docs/handoff.md#how-usage-is-counted)
+  from locally configured Magpie providers. The thread meter continues
+  working without gateway data.
+
 ## 0.5.0
 
 ### Upgrade

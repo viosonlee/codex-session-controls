@@ -42,7 +42,8 @@ def _manage(memory: Memory, args: list[str]) -> str:
         rows = memory.search(query, 10)
     else:
         raise ValueError('usage: memory list | set KEY TEXT | show ID | forget ID | search TEXT')
-    return '\n'.join(f"#{row['id']} {row['role']} {row['label']} {excerpt(row['body'], query, 200)}" for row in rows) or 'no matches'
+    return '\n'.join(f"#{row['id']} {row['role']} {row['label']} {excerpt(row['body'], query, 200)}"
+                      for row in rows if row['label'] != 'pirten_review') or 'no matches'
 
 
 def run(state: SessionState, tokens: list[str], root: Path, cwd: Path) -> str:
@@ -91,6 +92,7 @@ def run(state: SessionState, tokens: list[str], root: Path, cwd: Path) -> str:
             detail = ('{event} {category} {at}'.format(**failure) if failure and
                       all(k in failure for k in ('event', 'category', 'at')) else 'none')
             return '\n'.join([f'missing hooks: {missing}', 'Review trust with /hooks in Codex.',
+                              f"pirten: {state.pirten.mode}; max attempts: {state.pirten.max_attempts}; block subagents on match: {'on' if state.pirten.block_subagents else 'off'}",
                               f"last event: {memory.meta.get('last_event', 'none')}",
                               f"last successful hooks: {observed or 'none'}",
                               f"last hook failure: {detail}",

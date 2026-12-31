@@ -35,6 +35,7 @@ def checkpoint(memory: Memory) -> None:
     """Retain message numbers only. Each subsequent checkpoint scans just the delta."""
     refs = memory.meta.setdefault('fidelity_messages', {})
     rows = memory.db.execute("""SELECT id, role, body FROM messages WHERE id>?
+                                AND coalesce(label, '') != 'pirten_review'
                                 AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id""",
                              (refs.get('through', 0),))
     for row in rows:

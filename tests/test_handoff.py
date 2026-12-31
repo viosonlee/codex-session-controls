@@ -11,7 +11,7 @@ from codex_session_controls.handoff import START_MARKER
 from codex_session_controls.hook import dispatch
 from codex_session_controls.lifecycle import handle
 from codex_session_controls.memory import journal
-from codex_session_controls.state import HandoffPolicy, load_state, update_state
+from codex_session_controls.state import SCHEMA, HandoffPolicy, load_state, update_state
 
 
 # Independent of the production outline and renderer. Commands and fenced blocks
@@ -928,7 +928,11 @@ class HandoffTests(unittest.TestCase):
         path = self.root / 'sessions' / 'legacy.json'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'schema': 1, 'recall': False}))
-        self.assertEqual(load_state('legacy', self.root).schema, 4)
+        migrated = load_state('legacy', self.root)
+        self.assertEqual(migrated.schema, SCHEMA)
+        self.assertFalse(migrated.recall)
+        self.assertEqual(migrated.pirten, load_state('fresh', self.root).pirten)
+        self.assertEqual(json.loads(path.read_text())['schema'], SCHEMA)
 
     def test_handoff_config_updates_thresholds_and_status_budget(self):
         status = execute_command('sid', 'handoff config token 120 turn 12 reserve-tokens 20 reserve-turns 2 attempts 3', self.root)

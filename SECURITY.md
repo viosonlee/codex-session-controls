@@ -33,6 +33,28 @@ Run `:cs doctor` to check the active path.
 | `history/archives/` | Optional masked copies of verified events |
 | `handoffs/` | Summaries, final replies, older versions and recovery drafts |
 | `diagnostics/` | Last hook failure event, error category and timestamp |
+| `pirten/` | Reminder logs containing thread and turn IDs, child agent paths, counts, times and outcomes. Storage cleanup removes them with their verified parent session after retention expires. |
+| `pirten.off` | Optional switch that disables input reminders and child follow-ups for this data directory |
+| `magpie.json` | Optional local provider names for estimating shared usage |
+
+The [input reminder](docs/setup.md#pirten-reviews) can send one prompt
+through the local client and incur model charges. It can read the thread
+rollout even with recording paused and checks local Paseo agent metadata
+when available. The thread log may include a digest of the first submission
+to detect duplicate callbacks. A reminder and its reply remain in the Codex
+rollout. Recognized reminder exchanges are excluded from automatic recall,
+snapshots and handoff material. Manual history queries can still show them.
+
+Review the shared prefix list before upgrading. A match also blocks
+supported subagent calls by default. This depends on Codex invoking a
+trusted `PreToolUse` hook. It cannot enforce a restriction on a client
+that skips the hook. Disabling reminders leaves the block in place.
+
+For locally configured providers, the meter can read the Magpie usage log to
+estimate the shared budget. It stores a file cursor, hashed request and
+response identifiers, and categories for matching routes in the session
+database. It does not copy gateway prompts, responses or credentials.
+Set `CODEX_SESSION_CONTROLS_MAGPIE_USAGE=0` to disable that input.
 
 The hook registration file and Codex's own rollouts live outside this
 tool's data directory. Changing the data root does not relocate them.

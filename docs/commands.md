@@ -19,6 +19,7 @@ For terminal equivalents, see [terminal access](setup.md#terminal-access).
 | `:cs history stats` | Indexed events, coverage and unavailable, truncated or unpaired records |
 | `:cs history sessions` | Current reader and authorized history sources |
 | `:cs handoff status` | Effective policy, model, limits, usage, attempts, trigger and recovery paths when present |
+| `:cs pirten status` | Shared model prefixes, reminder policy, delegation block and observed counts |
 | `:cs benchmark` | Offline retrieval benchmark using temporary synthetic sessions |
 
 A **turn** is a completed assistant turn when its ID is available. A **model
@@ -52,6 +53,37 @@ On resume, recording skips the paused part of the rollout. If the rollout
 is unavailable at resume or replaced, the new file's first sync imports
 only messages timestamped after resume. Handoff can still monitor usage
 while recording is paused. Use `:cs handoff off` to disable that separately.
+
+## Input reminders and subagents
+
+The `pirten` commands use the shared [model prefix list](handoff.md#automatic-mode).
+It starts empty. For example, use `:cs default handoff model-prefix demo`
+for future sessions or `:cs handoff config model-prefix demo` for this one.
+The calling model must match even with `:cs pirten on`.
+
+After the first question and completed reply the client can send one
+reminder, “注意依照指令推进，有不明白的地方请询问用户”. A second user input
+prevents it. Progress and repeated callbacks cannot trigger another prompt.
+Handoff and the shared request cutoff take priority.
+
+| Command | Effect |
+| --- | --- |
+| `:cs pirten status` | Show the shared prefix, reminder policy, delegation block and counts. |
+| `:cs pirten logs` | Show counts, action and outcome for each recent attempt. |
+| `:cs pirten on` or `:cs pirten auto` | Allow the reminder on matching models. |
+| `:cs pirten off` | Disable reminders and child follow-ups in this session. |
+| `:cs pirten config max 4` | Lower the per-thread attempt ceiling. Valid range 0–16. |
+| `:cs pirten config block-subagents on` | Block delegation on matching models (default). |
+| `:cs pirten config block-subagents off` | Allow normal subagent use. |
+| `:cs pirten config subagents on` or `off` | Control child follow-ups when delegation is allowed. |
+| `:cs default pirten auto` or `on` or `off` | Set the reminder mode for new sessions. |
+| `:cs default pirten max 4` | Set the attempt ceiling for new sessions. |
+| `:cs default pirten block-subagents on` or `off` | Set the delegation block for new sessions. |
+| `:cs default pirten subagents on` or `off` | Set the child follow-up preference for new sessions. |
+
+Disabling reminders leaves the block in place. To allow subagents without
+child follow-ups, turn `subagents` off and then `block-subagents` off.
+The evidence check defaults to `0`. See [limits and logs](setup.md#limits-and-logs).
 
 ## Fidelity after compaction
 
@@ -145,7 +177,7 @@ are separate. See [history queries](history.md) to inspect a tool call.
 | `:cs default handoff model-prefix demo-` | Set one case-sensitive model prefix for new sessions in automatic mode. |
 | `:cs default handoff model-prefix demo-,Lab/` | Replace the defaults for new sessions. Either prefix enables monitoring. |
 | `:cs default handoff model-prefix ""` | Clear all default prefixes. New sessions start with automatic handoff off. |
-| `:cs default reset` | Restore built-in snapshot, recall, archive and handoff defaults. |
+| `:cs default reset` | Restore built-in snapshot, recall, archive, handoff and reminder defaults. |
 | `:cs reset` | Apply defaults to this session, return to session scope and clear pinned rules. |
 
 The first regular hook saves the session settings. Changing defaults leaves

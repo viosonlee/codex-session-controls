@@ -1,11 +1,14 @@
 [project]
 name = "codex-session-controls"
-version = "0.5.0"
+version = "0.6.0"
 description = "Per-session controls for Codex via hooks"
 requires-python = ">=3.10"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
+
+[project.optional-dependencies]
+pirten = ["websockets>=12"]
 
 [project.scripts]
 codex-session-controls = "codex_session_controls.cli:main"

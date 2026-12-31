@@ -38,6 +38,10 @@ when the model name starts with **any** configured prefix. The match is
 case-sensitive and independent of the provider. A match enables monitoring.
 The [budgets](#budgets) determine when the hook requests a handoff.
 
+The same list selects the [input reminder and subagent block](setup.md#pirten-reviews).
+A manual handoff override changes only the handoff switch. A pending handoff
+or a shared request estimate at the cutoff suppresses reminders.
+
 | Scope | One prefix | Multiple prefixes | Clear all |
 | --- | --- | --- | --- |
 | This session | `:cs handoff config model-prefix demo-` | `:cs handoff config model-prefix demo-,Lab/` | `:cs handoff config model-prefix ""` |
@@ -114,6 +118,34 @@ cause a request on the next eligible `Stop`.
 
 ### How usage is counted
 
+Magpie accounting is optional. To enable it, create `magpie.json` in the
+local data directory shown by `:cs doctor`. List the exact provider names
+that share one allowance. For example, replace both sample names below
+with names from your gateway.
+
+```json
+{"providers": ["demo-east", "demo-west"]}
+```
+
+This list is independent of model prefixes. A qualified model must have
+one of these names before the slash. For an unqualified model the hook
+checks the provider field. A missing, invalid or empty list leaves only
+the thread estimate. Changing the group recalculates gateway usage from
+the available log. Keep the file outside the source tree.
+
+- For configured providers the meter reads the local usage file at
+  `$XDG_CONFIG_HOME/magpie/usage.jsonl` (normally `~/.config/magpie/usage.jsonl`).
+  Set `CODEX_SESSION_CONTROLS_MAGPIE_USAGE` to an absolute file path or
+  `0` to disable this input. The meter matches the Codex session ID, counts
+  each route once and keeps the larger main-thread estimate from the gateway
+  and rollout. It adds shared `collab_spawn` requests at any depth and
+  client cancellations with upstream HTTP 200. A matching local response
+  ID prevents double counting these additions. Guardian approvals are shown
+  separately and excluded pending confirmation of provider accounting.
+  For example, 74 main requests, 14 child requests and 2 such cancellations
+  reach the default cutoff of 90. Only the parent requests the handoff.
+  If the file disappears, previously observed routes remain counted.
+  Without gateway evidence the original per-thread estimate applies.
 - With automatic handoff enabled, `PostToolUse` checks incremental usage during
   long turns. The first token crossing is remembered even when a later sample
   drops below the cutoff in the same batch or after compaction. The next

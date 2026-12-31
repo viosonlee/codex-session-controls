@@ -115,6 +115,8 @@ def open_memory(path: Path) -> Iterator[Memory]:
 
 
 def _highlight(refs: dict[str, int], row: sqlite3.Row) -> None:
+    if row['role'] != 'note' and row['label'] == 'pirten_review':
+        return
     if row['role'] == 'user':
         refs.setdefault('goal', row['id'])
         refs['latest request'] = row['id']
@@ -261,8 +263,8 @@ class Memory:
             self._index(key, label, body)
         else:
             self.meta.pop('fts_ready', None)
-        if label:
-            self.db.execute("UPDATE messages SET replaced_by=? WHERE label=? AND id<? AND replaced_by IS NULL",
+        if role == 'note' and label:
+            self.db.execute("UPDATE messages SET replaced_by=? WHERE role='note' AND label=? AND id<? AND replaced_by IS NULL",
                             (key, label, key))
         return key
 
@@ -326,6 +328,7 @@ class Memory:
 
     def recent(self, count: int = 10, boundary: int | None = None) -> list[sqlite3.Row]:
         return self.db.execute("""SELECT * FROM messages WHERE body IS NOT NULL AND replaced_by IS NULL
+            AND (role='note' OR coalesce(label, '') != 'pirten_review')
             AND id<=? ORDER BY id DESC LIMIT ?""", (boundary if boundary is not None else 2**63-1, count)).fetchall()
 
     def search(self, query: str, limit: int, *, automatic: bool = False) -> list[sqlite3.Row]:
@@ -348,7 +351,7 @@ class Memory:
             words = list(dict.fromkeys(words + expanded))[:48]
             if not words:
                 return []
-        active = "body IS NOT NULL AND replaced_by IS NULL"
+        active = "body IS NOT NULL AND replaced_by IS NULL AND (role='note' OR coalesce(label, '') != 'pirten_review')"
         if self.fts and words:
             match = " OR ".join(f'"{word}"' for word in words)
             rows = self.db.execute(f"""SELECT m.* FROM search_index JOIN messages m ON m.id=search_index.rowid
@@ -396,6 +399,7 @@ class Memory:
             return
         if policy.mode in ('replies', 'hybrid'):
             count = self.db.execute("""SELECT count(*) FROM messages WHERE role='assistant'
+                AND coalesce(label, '') != 'pirten_review'
                 AND id>(SELECT coalesce(max(boundary),0) FROM snapshots)""").fetchone()[0]
             if count >= policy.reply_threshold:
                 self.snapshot('replies', policy.keep_replies)
@@ -465,7 +469,8 @@ class Memory:
 
     def _handoff_rows(self, after: int, through: int, *, latest_reply: bool = False) -> sqlite3.Cursor:
         sql = '''SELECT * FROM messages WHERE id>? AND id<=?
-                 AND body IS NOT NULL AND replaced_by IS NULL'''
+                 AND body IS NOT NULL AND replaced_by IS NULL
+                 AND (role='note' OR coalesce(label, '') != 'pirten_review') '''
         params: list[object] = [after, through]
         if 'handoff_material_baseline_id' in self.meta:
             # A partial JSONL line may first become readable after reset. Only
@@ -527,9 +532,11 @@ class Memory:
         latest_user = latest_assistant = None
         if baseline is None:
             latest_user = self.db.execute("""SELECT * FROM messages WHERE role='user'
-                AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
+                AND (role='note' OR coalesce(label, '') != 'pirten_review') AND body IS NOT NULL AND replaced_by IS NULL
+                ORDER BY id DESC LIMIT 1""").fetchone()
             latest_assistant = self.db.execute("""SELECT * FROM messages WHERE role='assistant'
-                AND body IS NOT NULL AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
+                AND (role='note' OR coalesce(label, '') != 'pirten_review') AND body IS NOT NULL AND replaced_by IS NULL
+                ORDER BY id DESC LIMIT 1""").fetchone()
         shared_notes: list[dict] = []
         scope = getattr(state, "scope", "session")
         # Shared notes have no session-local boundary. Keep the scope and recall

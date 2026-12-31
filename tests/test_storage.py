@@ -390,6 +390,25 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(self.db('archive').exists())
         self.assertGreater(self.log('archive').stat().st_size, 1000000)
 
+    def test_pirten_review_log_tracks_parent_and_pending_blocks_expiration(self):
+        self.old_and_new()
+        logs = self.root / 'pirten'
+        logs.mkdir()
+        path = logs / 'old.json'
+        path.write_text(json.dumps(dict(session_id='old', parent_id='old', status='waiting',
+                                        attempts=[], review_turns={}, attempt_total=0)))
+        item = next(item for item in self.storage('list')['items'] if item['session_id'] == 'old')
+        self.assertIn('pirten_pending', item['protected_by'])
+        self.assertEqual(self.storage('clean --dry-run')['actions'], [])
+        report = json.loads(path.read_text())
+        report['status'] = 'passed'
+        path.write_text(json.dumps(report))
+        plan = self.storage('clean --dry-run')['actions']
+        self.assertEqual(len(plan), 1)
+        self.assertIn('pirten/old.json', self.storage('inspect old')['files'])
+        self.storage('clean')
+        self.assertFalse(path.exists())
+
     def test_optimize_releases_free_pages_without_changing_ids_or_snapshots(self):
         self.seed('recent', days=2)
         with journal('recent', self.root) as memory:

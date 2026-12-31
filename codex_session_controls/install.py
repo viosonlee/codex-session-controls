@@ -9,8 +9,14 @@ import sys
 import tempfile
 from typing import Any
 
-from .lifecycle import EVENTS
+from .lifecycle import AGENT_MATCHER, EVENTS
 from .state import codex_home, locked_file
+
+
+# Only migrate an exact group emitted by the previous installer. Changing a
+# shared matcher would change the behavior of other users' hooks.
+_PREVIOUS_AGENT_MATCHER = (r"^(?:Agent|(?:collaboration\.)?(?:spawn_agent|spawn_agents_on_csv|"
+                           r"resume_agent|followup_task|send_input|send_message))$")
 
 
 def hooks_path(home: Path | None = None) -> Path:
@@ -91,8 +97,16 @@ def _configure(path: Path, enabled: bool) -> tuple[Path, bool]:
             if name == "UserPromptSubmit":
                 legacy = Path(__file__).resolve().parents[1] / "codex_vcc" / "hook.py"
                 groups = _remove(groups, shlex.join([sys.executable, str(legacy)]))
+            if enabled and name == "PreToolUse":
+                previous = {"matcher": _PREVIOUS_AGENT_MATCHER,
+                            "hooks": [{"type": "command", "command": hook_command()}]}
+                groups = [dict(group, matcher=AGENT_MATCHER) if group == previous else group
+                          for group in groups]
             if enabled and not _contains(groups):
-                groups = [*groups, {"hooks": [{"type": "command", "command": hook_command()}]}]
+                group = {"hooks": [{"type": "command", "command": hook_command()}]}
+                if name == "PreToolUse":
+                    group["matcher"] = AGENT_MATCHER
+                groups = [*groups, group]
             elif not enabled:
                 groups = _remove(groups, hook_command())
             if groups == original:

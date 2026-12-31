@@ -439,6 +439,10 @@ def _query(db, sources, action, args, cursor, limit, *, current_turn=None, index
                  FROM history_events e JOIN history_sources s ON s.generation=e.generation
                  WHERE s.session_id=?"""
         params = [sources.session]
+        if indexed_messages is not None:
+            # Only automatic recall excludes reviews. Manual history stays complete.
+            sql += """ AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id=e.message_id
+                         AND m.role!='note' AND m.label='pirten_review')"""
         if action in ('ask', 'search') and current_turn is None:
             row = db.execute('SELECT data FROM metadata WHERE id=1').fetchone()
             if row:

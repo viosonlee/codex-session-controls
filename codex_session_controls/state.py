@@ -16,7 +16,7 @@ except ImportError:
 
 from .redaction import redact
 
-SCHEMA = 4
+SCHEMA = 5
 DEFAULT_KEEP = 20
 DEFAULT_REPLIES = 75
 DEFAULT_CONTEXT = 80
@@ -28,6 +28,7 @@ DEFAULT_HANDOFF_RESERVE_TURNS = 1
 DEFAULT_HANDOFF_MAX_ATTEMPTS = 1
 DEFAULT_HANDOFF_REQUEST_THRESHOLD = 100
 DEFAULT_HANDOFF_RESERVE_REQUESTS = 10
+PIRTEN_MAX_ATTEMPTS = 16
 
 
 def normalize_model_prefixes(value: object) -> list[str] | None:
@@ -39,6 +40,13 @@ def normalize_model_prefixes(value: object) -> list[str] | None:
                 or any(ch.isspace() for ch in prefix) or redact(prefix) != prefix):
             return None
     return list(dict.fromkeys(value))
+
+
+def matching_model_prefixes(model: object, prefixes: list[str]) -> list[str]:
+    """Use the same case-sensitive model rule for all automatic actions."""
+    if not isinstance(model, str) or not model.isprintable() or not model.strip():
+        return []
+    return [prefix for prefix in prefixes if model.startswith(prefix)]
 
 
 @dataclass
@@ -103,6 +111,40 @@ class ArchivePolicy:
 
     enabled: bool = False
 
+
+@dataclass
+class PirtenPolicy:
+    mode: str = "auto"
+    max_attempts: int = PIRTEN_MAX_ATTEMPTS
+    include_subagents: bool = True
+    block_subagents: bool = True
+
+    @classmethod
+    def from_dict(cls, raw: object) -> PirtenPolicy:
+        if not isinstance(raw, dict):
+            return cls()
+        mode = raw.get("mode", "auto")
+        attempts = raw.get("max_attempts", PIRTEN_MAX_ATTEMPTS)
+        if type(attempts) is not int:
+            attempts = 0
+        return cls(
+            mode=mode if mode in ("auto", "on", "off") else "off",
+            max_attempts=max(0, min(attempts, PIRTEN_MAX_ATTEMPTS)),
+            include_subagents=raw.get("include_subagents", True) is True,
+            block_subagents=raw.get("block_subagents", True) is True,
+        )
+
+    def limit(self, root: Path, *, child: bool = False) -> int:
+        enabled = os.getenv("CODEX_SESSION_CONTROLS_PIRTEN", "1").strip().lower()
+        if (enabled not in ("1", "on", "true", "yes") or self.mode == "off"
+                or child and not self.include_subagents or (root / "pirten.off").exists()):
+            return 0
+        try:
+            ceiling = int(os.getenv("CODEX_SESSION_CONTROLS_PIRTEN_MAX", PIRTEN_MAX_ATTEMPTS))
+        except ValueError:
+            return 0
+        return max(0, min(ceiling, self.max_attempts, PIRTEN_MAX_ATTEMPTS))
+
 @dataclass
 class Rule:
     id: int
@@ -124,6 +166,7 @@ class SessionState:
     scope: str = "session"
     fidelity: bool = False
     fidelity_pending: bool = False
+    pirten: PirtenPolicy = field(default_factory=PirtenPolicy)
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["schema"] = SCHEMA
@@ -290,6 +333,7 @@ def _normalize(raw: dict[str, Any], session_id: str, *, defaults: bool = False) 
         compression=compression,
         handoff=handoff,
         archive=archive,
+        pirten=PirtenPolicy.from_dict(raw.get("pirten")),
         recall=bool(raw.get("recall", True)),
         rules=rules,
         recall_mode=raw.get("recall_mode") if raw.get("recall_mode") in ("auto", "passive", "deep") else "auto",
@@ -298,11 +342,15 @@ def _normalize(raw: dict[str, Any], session_id: str, *, defaults: bool = False) 
         fidelity_pending=raw.get("fidelity_pending") is True,
     )
 
+def _defaults(state: SessionState) -> dict[str, Any]:
+    return {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
+            "recall_mode": state.recall_mode, "scope": state.scope, "pirten": asdict(state.pirten),
+            "handoff": asdict(state.handoff), "archive": asdict(state.archive), "rules": []}
+
+
 def load_defaults(root: Path | None = None) -> dict[str, Any]:
     state = _normalize(_read_json(defaults_path(root)) or _default_dict(), "defaults", defaults=True)
-    return {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
-            "recall_mode": state.recall_mode, "scope": state.scope,
-            "handoff": asdict(state.handoff), "archive": asdict(state.archive), "rules": []}
+    return _defaults(state)
 
 def load_state(session_id: str, root: Path | None = None) -> SessionState:
     path = session_path(session_id, root)
@@ -366,8 +414,6 @@ def save_defaults(change: Callable[[dict[str, Any]], None], root: Path | None = 
         base = load_defaults(root)
         change(base)
         state = _normalize(base, "defaults", defaults=True)
-        result = {"schema": SCHEMA, "compression": asdict(state.compression), "recall": state.recall,
-                  "recall_mode": state.recall_mode, "scope": state.scope,
-                  "handoff": asdict(state.handoff), "archive": asdict(state.archive), "rules": []}
+        result = _defaults(state)
         _atomic_write(defaults_path(root), result)
         return result
