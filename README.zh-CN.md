@@ -38,7 +38,7 @@ python3 -m codex_session_controls.cli doctor
 
 `:cs` 命令成功被拦截时，无需发起模型请求。桌面应用和 IDE 能否使用这些命令，取决于当前会话是否执行本地 `UserPromptSubmit` Hook 并展示结果。项目尚未逐一实测这些客户端。若模型直接回答了命令，请先看[排障指南](docs/setup.md#troubleshooting)。
 
-[0.6.0 版](CHANGELOG.md#060) 新增一次性提示、子代理限制和可选的 Magpie 共享用量估算。升级后请核对已有的模型前缀，重新运行安装命令，并在 `/hooks` 审核新增的 Hook。
+[0.6.1 版](CHANGELOG.md#061) 通过现有 Stop Hook 在回复下方显示会话统计。从 [0.6.0](CHANGELOG.md#060) 之前的版本升级时，请核对已有的模型前缀，重新运行安装命令，并在 `/hooks` 审核新增的 Hook。
 
 ### 模型前缀、一次性提示和子代理限制
 

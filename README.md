@@ -92,9 +92,10 @@ model: demo-large
 automatic match: no
 ```
 
-[Version 0.6.0](CHANGELOG.md#060) adds one-time reminders, delegation
-controls and optional Magpie accounting. Review your existing model
-prefixes on upgrade. Fresh installs include no local settings.
+[Version 0.6.1](CHANGELOG.md#061) adds end-of-reply counts to the existing
+Stop hook. If you are upgrading from before [0.6.0](CHANGELOG.md#060),
+review the shared model prefixes and the new handlers in `/hooks`.
+Fresh installs include no local settings.
 
 ## Defaults and controls
 

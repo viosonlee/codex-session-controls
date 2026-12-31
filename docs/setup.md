@@ -41,13 +41,13 @@ the next hook invocation.
 ## Install from a wheel
 
 Use this alternative if you already have a release wheel. For example, with
-the [0.6.0 wheel](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.6.0)
+the [0.6.1 wheel](https://github.com/viosonlee/codex-session-controls/releases/tag/v0.6.1)
 in the current directory on a POSIX system, run the following
 in a directory **outside the source checkout**.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install ./codex_session_controls-0.6.0-py3-none-any.whl
+.venv/bin/python -m pip install ./codex_session_controls-0.6.1-py3-none-any.whl
 .venv/bin/codex-session-controls install
 .venv/bin/codex-session-controls doctor
 ```

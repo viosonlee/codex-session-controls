@@ -2,9 +2,24 @@
 
 ## Unreleased
 
-- Show cumulative user inputs, assistant replies and progress updates below
-  normal replies while handoff monitoring is on. Include the estimated
-  request margin when available. Check the last counts with `:cs handoff status`.
+## 0.6.1
+
+### Upgrade
+
+Update your checkout or install the 0.6.1 wheel in the same environment.
+The existing Stop hook handles the new counts. If you are upgrading from
+before 0.6.0, follow the [hook setup steps](https://github.com/viosonlee/codex-session-controls/blob/v0.6.1/docs/setup.md#pirten-reviews).
+
+### Changes
+
+- With handoff monitoring on and below the limits, supported clients show
+  [one line below the final reply](https://github.com/viosonlee/codex-session-controls/blob/v0.6.1/docs/handoff.md#end-of-reply-counts).
+  It shows cumulative user inputs and assistant messages, split into final
+  replies and progress updates, plus estimated requests remaining when available.
+- The summary makes no model request. It waits for a reply to a pending
+  reminder, marks confirmed reminders and gives handoff priority. Interrupted
+  turns and duplicate callbacks do not produce a new line.
+- Use `:cs handoff status` to check `last stop` if the client hides hook messages.
 
 ## 0.6.0
 
