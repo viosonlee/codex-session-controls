@@ -434,6 +434,11 @@ def _handoff_status(state: SessionState, memory: Memory) -> str:
         f"pending tokens: {meta.get('handoff_pending_tokens', 'none')}",
         f"last hook: {meta.get('last_event', 'none')} {meta.get('last_event_at', '')}".rstrip(),
     ]
+    if report := pirten.last_summary(memory.session_db_path.parent.parent, state.session_id, meta):
+        replies, updates = report['replies'], report['commentary']
+        detail = ' (includes reminder)' if report.get('reminder') is True else ''
+        lines.append(f"last stop: {report['users']} user{detail}, {replies + updates} assistant "
+                     f"({replies} final, {updates} commentary)")
     if usage := meta.get('magpie_usage'):
         lines.append(f"Magpie: main {usage['main']}, children {usage['children']}, "
                      f"cancelled {usage['cancelled']}, guardian excluded {usage['guardian']}, "
@@ -588,6 +593,7 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ":cs recall on|off|auto|passive|deep|last|stats",
             ":cs fidelity on|off|status|recover — review this session after compaction or once on the next prompt",
             ":cs handoff status|config|on|off|auto|now|show|reset",
+            ":cs handoff status — check limits, remaining requests and the last reported message counts",
             ":cs pirten status|logs|on|off|auto|config max N|config (subagents|block-subagents) on|off",
             ":cs default pirten auto|on|off|max N|(subagents|block-subagents) on|off",
             ":cs handoff auto — match any case-sensitive model prefix (off when unset)",

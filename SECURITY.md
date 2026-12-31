@@ -37,6 +37,11 @@ Run `:cs doctor` to check the active path.
 | `pirten.off` | Optional switch that disables input reminders and child follow-ups for this data directory |
 | `magpie.json` | Optional local provider names for estimating shared usage |
 
+While handoff monitoring is on, [end-of-reply counts](docs/handoff.md#end-of-reply-counts)
+can read this thread's rollout even with reminders or recording off. Counts,
+turn IDs and cursor metadata, including message ID digests, stay in the local
+reminder log or session database. The summary contains no message text.
+
 The [input reminder](docs/setup.md#pirten-reviews) can send one prompt
 through the local client and incur model charges. It can read the thread
 rollout even with recording paused and checks local Paseo agent metadata

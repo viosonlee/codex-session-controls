@@ -70,7 +70,7 @@ lifecycle events. The project registers these nine handlers.
 | `UserPromptSubmit` | Handles `:cs` commands locally or adds rules and relevant excerpts to an ordinary prompt. |
 | `PostToolUse` | Checks usage during a long turn and can save a draft or issue a wrap-up notice. |
 | `PreToolUse` | Blocks subagent delegation on matching models when the block is enabled. |
-| `Stop` | Records the answer, checks handoff first and evaluates the one-time input reminder. |
+| `Stop` | Records the answer, checks handoff first, evaluates the one-time input reminder and can show [message counts](handoff.md#end-of-reply-counts) below the reply. |
 | `SubagentStop` | Checks a direct child for an optional follow-up only when delegation is allowed. |
 | `PreCompact` | Saves a checkpoint before native compaction when recording is active. |
 | `Interrupt` | Attempts to save a recovery draft when a handoff is active. |

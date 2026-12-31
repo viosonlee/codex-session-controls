@@ -9,6 +9,7 @@ Python 3.10+ and SQLite. The core hooks use the Python standard library.
 | What you want to do | Type in Codex |
 | --- | --- |
 | Check remaining tokens, turns and estimated requests | `:cs handoff status` |
+| See user inputs, assistant replies and progress updates at the last normal stop | `:cs handoff status` under `last stop` |
 | Find a past failure and inspect its evidence | `:cs history errors` |
 | Pin an instruction for this session | `:cs rule add Run tests before handing off` |
 | Save a checkpoint for later recall | `:cs snapshot` |
@@ -55,6 +56,11 @@ for this session. Provider names alone do not enable these features.
 - Handoff and the [shared request cutoff](docs/handoff.md#how-usage-is-counted)
   take priority. Use `:cs handoff status` for estimates from configured Magpie providers and
   `:cs pirten status` or `:cs pirten logs` to inspect reminders.
+- With handoff monitoring on and below the cutoffs, supported clients show
+  [cumulative counts](docs/handoff.md#end-of-reply-counts) below the final reply.
+  The line splits assistant messages into final replies and progress updates
+  and includes the estimated request margin when available. Counting works
+  with reminders off and makes no model request.
 - On matching models `PreToolUse` blocks delegation by default. Inspect new
   or changed handlers in `/hooks` after rerunning `install`. The reminder
   switch `:cs pirten off` and the delegation switch

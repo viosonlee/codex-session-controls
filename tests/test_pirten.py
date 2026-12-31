@@ -75,6 +75,12 @@ class PirtenTests(unittest.TestCase):
     def log(self, sid='main'):
         return json.loads((self.logs / (sid + '.json')).read_text())
 
+    def assert_summary(self, result, users, replies, commentary=0, *, reminder=False):
+        detail = '（含自动补充）' if reminder else ''
+        self.assertEqual(result, {'systemMessage': (
+            f'会话统计｜用户输入 {users} 条{detail}｜助手消息 {replies + commentary} 条'
+            f'（正式回复 {replies}，进度 {commentary}）')})
+
     def pre_tool(self, tool='spawn_agent', **kwargs):
         return dispatch({**self.event, 'hook_event_name': 'PreToolUse', 'tool_name': tool,
                          'tool_input': {'model': 'other/child'}, **kwargs})
@@ -159,15 +165,141 @@ class PirtenTests(unittest.TestCase):
 
     def test_disable_and_foreign_stop_do_not_submit(self):
         with patch.dict(os.environ, CODEX_SESSION_CONTROLS_PIRTEN='0'):
-            dispatch(self.event)
+            self.assert_summary(dispatch(self.event), 1, 1)
         marker = self.root / 'pirten.off'
         marker.touch()
-        dispatch(self.event)
+        self.assertEqual(dispatch(self.event), {})
         marker.unlink()
-        dispatch(dict(self.event, stop_hook_active=True))
-        dispatch(dict(self.event, turn_id='different'))
+        self.assertEqual(dispatch(dict(self.event, stop_hook_active=True)), {})
+        self.assertEqual(dispatch(dict(self.event, turn_id='different')), {})
         self.steer.assert_not_called()
         self.assertFalse((self.logs / 'main.json').exists())
+
+    def test_stop_summary_counts_current_thread_once_per_answer_across_turns(self):
+        self.complete('UserMessage', id='second')
+        self.complete('AgentMessage', phase='commentary', id='progress')
+        self.complete('AgentMessage', phase='final_answer', id='result')
+        self.complete('AgentMessage', phase='final_answer', id='result')
+        self.write(self.parent, 'event_msg', type='item_completed', thread_id='foreign',
+                   item=dict(type='AgentMessage', content=[dict(text='unrelated')]))
+        self.message('user', 'sample')
+        self.message('assistant', 'sample')
+        self.message('assistant', 'private', phase='analysis')
+        self.complete('HookPrompt')
+        self.assert_summary(dispatch(dict(self.event, last_assistant_message='sample')), 2, 2, 1)
+        self.assertEqual(dispatch(self.event), {})
+        self.write(self.parent, 'event_msg', type='task_started', turn_id='next')
+        next_stop = dict(self.event, turn_id='next')
+        self.complete('AgentMessage', phase='commentary')
+        self.assertEqual(dispatch(next_stop), {})
+        self.complete('UserMessage')
+        self.complete('AgentMessage', phase='final_answer')
+        self.assert_summary(dispatch(next_stop), 3, 3, 2)
+        self.assertEqual(dispatch(next_stop), {})
+        self.assertIn('last stop: 3 user, 5 assistant (3 final, 2 commentary)',
+                      execute_command('main', 'handoff status', self.root))
+        self.steer.assert_not_called()
+        with journal('main', self.root) as memory:
+            self.assertEqual(memory.meta['handoff_state'], 'idle')
+            self.assertEqual(memory.meta['handoff_attempts'], 0)
+            self.assertEqual(memory.db.execute(
+                "SELECT count(*) FROM messages WHERE body LIKE '%会话统计%'").fetchone()[0], 0)
+
+    def test_summary_follows_effective_handoff_switch_independently_of_reminders(self):
+        execute_command('main', 'handoff off', self.root)
+        self.complete('UserMessage')
+        self.complete('AgentMessage')
+        self.assertEqual(dispatch(self.event), {})
+        execute_command('main', 'handoff auto', self.root)
+        self.assertEqual(dispatch(dict(self.event, model='other')), {})
+        execute_command('main', 'handoff on', self.root)
+        self.assert_summary(dispatch(dict(self.event, model='other')), 2, 2)
+        self.assertEqual(dispatch(dict(self.event, model='other')), {})
+        self.steer.assert_not_called()
+
+    def test_summary_without_reminders_never_steers_or_creates_review_log(self):
+        execute_command('main', 'pirten off', self.root)
+        self.assert_summary(dispatch(self.event), 1, 1)
+        self.assertEqual(dispatch(self.event), {})
+        self.assertIn('last stop: 1 user, 1 assistant (1 final, 0 commentary)',
+                      execute_command('main', 'handoff status', self.root))
+        self.assertFalse((self.logs / 'main.json').exists())
+        self.steer.assert_not_called()
+
+    def test_summary_skips_incomplete_records_and_competing_stop(self):
+        execute_command('main', 'pirten off', self.root)
+        self.assertEqual(dispatch(dict(self.event, stop_hook_active=True)), {})
+        self.assertEqual(dispatch(dict(self.event, transcript_path=None)), {})
+        data = self.parent.read_bytes()
+        self.parent.write_bytes(data[:-1])
+        self.assertEqual(dispatch(self.event), {})
+        self.parent.write_bytes(data)
+        self.assert_summary(dispatch(self.event), 1, 1)
+        self.steer.assert_not_called()
+
+    def test_summary_survives_toggling_reminders_without_duplicate_stop_output(self):
+        self.complete('UserMessage')
+        self.complete('AgentMessage')
+        self.assert_summary(dispatch(self.event), 2, 2)
+        execute_command('main', 'pirten off', self.root)
+        self.assertEqual(dispatch(self.event), {})
+        self.complete('UserMessage')
+        self.complete('AgentMessage')
+        self.assert_summary(dispatch(self.event), 3, 3)
+        execute_command('main', 'pirten on', self.root)
+        self.assertEqual(dispatch(self.event), {})
+        self.assertIn('last stop: 3 user, 3 assistant (3 final, 0 commentary)',
+                      execute_command('main', 'handoff status', self.root))
+        self.steer.assert_not_called()
+
+    def test_summary_waits_for_confirmed_reminder_even_when_switched_off(self):
+        self.assertEqual(dispatch(self.event), {})
+        with patch.dict(os.environ, CODEX_SESSION_CONTROLS_PIRTEN='0'):
+            self.assertEqual(dispatch(self.event), {})
+        dispatch(dict(self.event, hook_event_name='UserPromptSubmit', prompt=pirten.REVIEW))
+        execute_command('main', 'pirten off', self.root)
+        # The callback arrived before the second user message was written.
+        self.assertEqual(dispatch(self.event), {})
+        self.write(self.parent, 'event_msg', type='item_completed', thread_id='main',
+                   item=dict(type='UserMessage', content=[dict(text=pirten.REVIEW)]))
+        self.assertEqual(dispatch(self.event), {})
+        self.complete('AgentMessage', phase='final_answer')
+        self.assert_summary(dispatch(self.event), 2, 2, reminder=True)
+        self.assertIn('last stop: 2 user (includes reminder), 2 assistant (2 final, 0 commentary)',
+                      execute_command('main', 'handoff status', self.root))
+        self.steer.assert_called_once()
+
+    def test_interrupted_turn_ignores_late_stop_and_next_reply_gets_summary(self):
+        dispatch(dict(self.event, hook_event_name='Interrupt'))
+        self.assertEqual(dispatch(self.event), {})
+        self.assertNotIn('last stop:', execute_command('main', 'handoff status', self.root))
+        self.steer.assert_not_called()
+        self.write(self.parent, 'event_msg', type='task_started', turn_id='next')
+        self.complete('UserMessage')
+        self.complete('AgentMessage')
+        self.assert_summary(dispatch(dict(self.event, turn_id='next')), 2, 2)
+
+    def test_paused_recording_skips_aborted_stop_but_counts_next_answer(self):
+        execute_command('main', 'off', self.root)
+        self.complete('UserMessage')
+        self.complete('AgentMessage')
+        self.write(self.parent, 'event_msg', type='turn_aborted', turn_id='t')
+        self.assertEqual(dispatch(self.event), {})
+        self.write(self.parent, 'event_msg', type='task_started', turn_id='next')
+        self.complete('UserMessage')
+        self.complete('AgentMessage')
+        self.assert_summary(dispatch(dict(self.event, turn_id='next')), 3, 3)
+        self.steer.assert_not_called()
+        with journal('main', self.root) as memory:
+            self.assertEqual(memory.db.execute('SELECT count(*) FROM messages').fetchone()[0], 0)
+
+    def test_armed_handoff_has_no_summary(self):
+        execute_command('main', 'handoff now', self.root)
+        result = dispatch(dict(self.event, last_assistant_message='normal answer'))
+        self.assertEqual(set(result), {'decision', 'reason'})
+        self.assertIn('SESSION_HANDOFF', result['reason'])
+        self.assertNotIn('会话统计', result['reason'])
+        self.steer.assert_not_called()
 
     def test_full_review_recounts_without_inventing_or_doubling_messages(self):
         for i in range(1, 15):
@@ -178,7 +310,10 @@ class PirtenTests(unittest.TestCase):
             self.message('user', '<environment_context>stuff')
             self.message('assistant', 'sample')
             self.message('user', 'sample')
-            self.assertEqual(dispatch(self.event), {})
+            if i == 1:
+                self.assertEqual(dispatch(self.event), {})
+            else:
+                self.assert_summary(dispatch(self.event), i, i)
             self.assertEqual(dispatch(self.event), {})
             self.assertEqual(self.steer.call_count, 1)
             self.complete('UserMessage')
@@ -369,7 +504,9 @@ class PirtenTests(unittest.TestCase):
             self.assertEqual(dispatch(self.event), {})
             self.assertEqual(self.log()['attempted'], 1)
             self.complete('AgentMessage', id='review-1')
-            self.assertEqual(dispatch(self.event), {})
+            self.assert_summary(dispatch(self.event), 2, 2, 1, reminder=True)
+            self.assertIn('last stop: 2 user (includes reminder), 3 assistant (2 final, 1 commentary)',
+                          execute_command('main', 'handoff status', self.root))
             self.assertEqual(dispatch(dict(self.event, stop_hook_active=True)), {})
             self.assertEqual(self.log()['status'], 'passed')
             self.assertEqual([a['action'] for a in self.log()['attempts']], ['steer'])
@@ -437,6 +574,10 @@ class PirtenTests(unittest.TestCase):
         self.message('assistant', 'result', phase='final_answer')
         dispatch(self.event)
         self.steer.assert_called_once()
+        self.message('user', 'more details')
+        self.message('assistant', 'updated result', phase='final_answer')
+        self.assert_summary(dispatch(self.event), 2, 2, 1)
+        self.steer.assert_called_once()
 
     def test_delayed_input_cannot_trigger_a_second_steer(self):
         self.assertEqual(dispatch(self.event), {})
@@ -448,7 +589,7 @@ class PirtenTests(unittest.TestCase):
         self.assertEqual(dispatch(self.event), {})
         self.assertEqual(self.log()['attempted'], 1)
         self.complete('AgentMessage', id='reply-to-delivery')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 2, 3, 1)
         self.steer.assert_called_once()
         self.assertEqual([a['action'] for a in self.log()['attempts']], ['steer'])
         self.assertEqual(self.log()['status'], 'passed')
@@ -462,7 +603,7 @@ class PirtenTests(unittest.TestCase):
         self.assertEqual(dispatch(self.event), {})
         self.assertEqual(self.log()['status'], 'delivery_pending')
         self.complete('AgentMessage', phase='final_answer')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 2, 2, 15)
         self.assertEqual(self.log()['status'], 'passed')
         self.steer.assert_called_once_with('main', 't', pirten.REVIEW)
 
@@ -473,7 +614,7 @@ class PirtenTests(unittest.TestCase):
         self.complete('UserMessage', id='first')
         self.complete('UserMessage', id='second')
         self.message('assistant', 'answer')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 2, 1)
         self.assertEqual(self.log()['users'], 2)
         self.steer.assert_not_called()
 
@@ -504,7 +645,7 @@ class PirtenTests(unittest.TestCase):
         self.complete('AgentMessage', 'child')
         dispatch(dict(self.sub, turn_id='u2'))
         event = dict(self.event, turn_id='next')
-        self.assertEqual(dispatch(event), {})
+        self.assert_summary(dispatch(event), 2, 3)
         self.assertEqual(self.log()['status'], 'no_progress')
         self.assertEqual(self.log()['attempted'], 2)
         self.write(self.parent, 'response_item', type='function_call_output', output='new result')
@@ -622,23 +763,23 @@ class PirtenTests(unittest.TestCase):
                 self.write(self.parent, 'event_msg', type='task_started', turn_id=turn)
                 self.write(self.parent, 'response_item', type='function_call_output', output=str(i))
                 self.complete('AgentMessage')
-                self.assertEqual(dispatch(dict(self.event, turn_id=turn)), {})
+                self.assert_summary(dispatch(dict(self.event, turn_id=turn)), 1, i + 2)
         self.assertEqual(self.steer.call_count, 16)
         self.assertEqual((self.log()['status'], self.log()['assistants']), ('limit', 21))
 
     def test_timeout_and_unavailable_transport_fail_open(self):
         self.steer.side_effect = TimeoutError('private response')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 1, 1)
         self.assertEqual(self.log()['status'], 'failed')
         self.assertNotIn('private response', json.dumps(self.log()))
         self.steer.side_effect = None
         self.steer.return_value = 'no_socket'
         self.complete('AgentMessage')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 1, 2)
         self.assertEqual(self.log()['status'], 'failed')
         self.complete('UserMessage')
         self.complete('AgentMessage')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 2, 3)
         self.assertEqual(self.log()['status'], 'passed')
         self.steer.assert_called_once()
 
@@ -674,7 +815,7 @@ class PirtenTests(unittest.TestCase):
         self.assertEqual(dispatch(self.event), {})
         self.complete('UserMessage', id='steer')
         self.complete('AgentMessage', id='reply')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 2, 2)
         self.assertEqual(dispatch(self.event), {})
         log = self.log()
         self.assertEqual((log['status'], log['users'], log['assistants'], log['attempted']), ('passed', 2, 2, 1))
@@ -704,7 +845,7 @@ class PirtenTests(unittest.TestCase):
         prior = dict(action='block', turn_id='t', users=2, assistants=1, epoch=int(time.time()))
         (self.logs / 'main.json').write_text(json.dumps(dict(
             session_id='main', parent_id='main', status='requested', attempts=[prior])))
-        self.assertEqual(dispatch(dict(self.event, stop_hook_active=True)), {})
+        self.assert_summary(dispatch(dict(self.event, stop_hook_active=True)), 2, 2)
         self.assertEqual(self.log()['status'], 'passed')
         self.assertEqual(self.log()['attempts'], [prior])
         self.steer.assert_not_called()
@@ -770,9 +911,9 @@ class PirtenTests(unittest.TestCase):
         self.steer.return_value = 'no_socket'
         dispatch(self.event)
         self.complete('AgentMessage')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 1, 2)
         self.complete('AgentMessage')
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 1, 3)
         status = execute_command('main', 'pirten', self.root)
         report = execute_command('main', 'pirten logs', self.root)
         for field in ('effective limit: 2', 'review state: limit', 'messages: 1 user, 3 assistant', 'remaining: 0'):
@@ -786,7 +927,7 @@ class PirtenTests(unittest.TestCase):
         directory = self.logs / 'main'
         directory.mkdir(parents=True)
         (directory / 'main.json').write_text(json.dumps(dict(session_id='main', attempted=16, attempts=[])))
-        self.assertEqual(dispatch(self.event), {})
+        self.assert_summary(dispatch(self.event), 1, 1)
         self.assertEqual((self.log()['status'], self.log()['attempted']), ('limit', 16))
         self.steer.assert_not_called()
 

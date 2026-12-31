@@ -11,6 +11,7 @@ import sqlite3
 from . import fidelity, history_query, pirten, request_budget
 from .archive import archive_sync
 from .memory import Memory, journal, open_memory, shared_path
+from .pirten_rollout import StopSummary
 from .state import SessionState, load_state, locked_file, matching_model_prefixes, save_state, session_path, utc_now
 from .transcript import handoff_model, model_rollout, sync, sync_usage
 from .handoff import (PROMPT_BYTES, clear_handoff_checkpoints, clear_handoff_error, handoff_error_message,
@@ -177,7 +178,8 @@ def _request_handoff(memory: Memory, material: dict, *, retry_reason: str = '') 
     return {'decision': 'block', 'reason': prompt}
 
 
-def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, message: str | None) -> dict | None:
+def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path,
+                  message: str | None) -> dict | StopSummary | None:
     result = _advance_handoff(memory, state, event, root, message)
     if result:
         memory.meta.get('pirten_review_turns', {}).pop(event.get('turn_id') or '', None)
@@ -186,11 +188,21 @@ def _stop_handoff(memory: Memory, state: SessionState, event: dict, root: Path, 
         deferred = memory.meta.pop('handoff_deferred_enabled', None)
         if state.handoff.mode == 'auto' and deferred is not None:
             state.handoff.enabled = deferred and not state.handoff.reserve_error()
+    requests = request_budget.estimate(memory.meta)
     if (not result and memory.meta['handoff_state'] == 'idle'
             and not memory.is_prior_handoff_turn(event.get('turn_id'))
-            and (request_budget.estimate(memory.meta) or 0) < state.handoff.request_cutoff):
+            and (requests or 0) < state.handoff.request_cutoff):
+        turn = event.get('turn_id')
+        if turn and (turn == memory.meta.get('interrupted_turn') or turn in memory.meta.get('aborted_turns', [])):
+            return {}
+        matched = memory.meta.get('handoff_auto_match')
+        if state.handoff.enabled and not event.get('stop_hook_active'):
+            if not matched or not state.pirten.limit(root):
+                return pirten.summary_only(event, root, memory.meta, requests, state.handoff.request_cutoff)
+            previous = memory.meta.get('stop_counts', {}).get('last_summary')
+            return StopSummary(requests, state.handoff.request_cutoff, previous)
         # An explicit handoff on/off overrides only handoff, not the model rule.
-        return None if memory.meta.get('handoff_auto_match') else {}
+        return None if matched else {}
     if not memory.is_prior_handoff_turn(event.get('turn_id')):
         pirten.cancel(event, root)
     return result
@@ -433,8 +445,8 @@ def handle(event: dict, root: Path) -> dict:
         result = _handle(event, root, state)
         if not path.exists() or state.handoff.enabled != was_enabled or state.fidelity_pending != queued:
             save_state(state, root)
-    if result is None:
-        return pirten.stop(event, root, matched_prefixes=state.handoff.model_prefixes)
+    if result is None or isinstance(result, StopSummary):
+        return pirten.stop(event, root, matched_prefixes=state.handoff.model_prefixes, summary=result)
     if event['hook_event_name'] == 'SessionEnd' and (root / 'storage.json').is_file():
         from .storage import automatic
         from .state import record_hook_failure
@@ -445,7 +457,7 @@ def handle(event: dict, root: Path) -> dict:
     return result
 
 
-def _handle(event: dict, root: Path, state: SessionState) -> dict | None:
+def _handle(event: dict, root: Path, state: SessionState) -> dict | StopSummary | None:
     name = event['hook_event_name']
     sid = state.session_id
     policy = state.compression
@@ -460,8 +472,13 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict | None:
             apply_handoff_model(memory, state, model=event.get('model'),
                                 transcript_path=transcript_path, turn_id=turn)
         if name == 'UserPromptSubmit':
+            if turn and meta.get('interrupted_turn') == turn:
+                meta.pop('interrupted_turn')
             track = not prior and meta.get('handoff_auto_match') is True and state.pirten.limit(root) > 0
             review_kind = pirten.review_input_kind(event, root, track=track)
+        elif name == 'Interrupt' and turn:
+            # A delayed Stop may arrive before the rollout records the abort.
+            meta['interrupted_turn'] = turn
         if name == 'SessionEnd' or meta.get('last_event') == 'SessionEnd':
             # Keep the close/reopen boundary even when handoff is disabled.
             meta.update(last_event=name, last_event_at=utc_now())

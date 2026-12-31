@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 
-from .pirten_rollout import CHILD_REVIEW, REVIEW, Counts, observe, review_body
+from .pirten_rollout import CHILD_REVIEW, REVIEW, Counts, StopSummary, observe, review_body
 from .state import (_atomic_write, codex_home, load_state, locked_file, matching_model_prefixes,
                     record_hook_failure, session_path, utc_now)
 
@@ -236,8 +236,52 @@ def review_continuation(event: dict, root: Path) -> bool:
         return False
 
 
+def summary_only(event: dict, root: Path, meta: dict, requests: int | None, cutoff: int) -> dict:
+    """Manual handoff or reminders off. Keep the cursor out of the reminder log."""
+    if not event.get('transcript_path') or not event.get('turn_id'):
+        return {}
+    log = meta.setdefault('stop_counts', {})
+    try:
+        counts = observe(event, event['session_id'], False, log)
+        if counts:
+            # A switch can change while a reminder is in flight. Read its
+            # acknowledgement without creating or modifying the review log.
+            review = _review_log(root, event['session_id'])
+            if (counts.users < 2 and review.get('turn_id') == counts.turn
+                    and review.get('status') in ACTIVE_REVIEWS):
+                return {}
+            summary = StopSummary(requests, cutoff, review.get('last_summary'))
+            return summary.output(counts, log, review=review)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        pass
+    return {}
+
+
+def _review_log(root: Path, sid: str) -> dict:
+    try:
+        log = read_log(_path(root, sid))
+        return log if log.get('parent_id') == sid else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def last_summary(root: Path, sid: str, meta: dict) -> dict | None:
+    """The reminder and count-only paths may have been active at different times."""
+    fields = ('at', 'users', 'replies', 'commentary')
+    reports = (meta.get('stop_counts', {}).get('last_summary'), _review_log(root, sid).get('last_summary'))
+    valid = (r for r in reports if isinstance(r, dict) and
+             all(type(r.get(key)) is int and r[key] >= 0 for key in fields))
+    return max(valid, key=lambda r: r['at'], default=None)
+
+
+def _finish(path: Path, log: dict, status: str, counts: Counts, summary: StopSummary | None) -> dict:
+    result = summary.output(counts, log) if summary else {}
+    _save(path, log, status)
+    return result
+
+
 def _review(root: Path, event: dict, child: bool, policy_limit: int,
-            include_subagents: bool, channel: str) -> tuple[dict, dict | None]:
+            include_subagents: bool, channel: str, summary: StopSummary | None) -> tuple[dict, dict | None]:
     sid = event.get('agent_id' if child else 'session_id')
     parent = event.get('session_id')
     if not sid or not parent or child and sid == parent:
@@ -283,19 +327,16 @@ def _review(root: Path, event: dict, child: bool, policy_limit: int,
             return {}, None
         # Replies confirm delivery. Their number never triggers a review.
         if pending is None and (not needs_input or log.get('inputs_satisfied')):
-            _save(path, log, 'passed')
-            return {}, None
+            return _finish(path, log, 'passed', counts, summary), None
         # A shorter rollout, cancellation or a lost acknowledgement cannot
         # reopen the same reminder. Only a known pre-send failure is retryable.
         if needs_input and any(
                 item.get('action') in ('steer', 'paseo', 'followup_task')
                 and item.get('error') not in ('no_socket', 'no_websockets', 'unavailable')
                 for item in log['attempts']):
-            _save(path, log, log.get('status', 'idle'))
-            return {}, None
+            return _finish(path, log, log.get('status', 'idle'), counts, summary), None
         if log.get('attempt_total', len(log['attempts'])) >= policy_limit:
-            _save(path, log, 'limit')
-            return {}, None
+            return _finish(path, log, 'limit', counts, summary), None
         # A reworded answer or a copy of our own steer is not fresh evidence.
         # Persist the boundary across Stop callbacks, new turn IDs and restarts.
         recent = log['attempts'][-2:]
@@ -303,8 +344,7 @@ def _review(root: Path, event: dict, child: bool, policy_limit: int,
                 and len(recent) == 2
                 and all(item.get('evidence') == counts.evidence and item.get('transport') != 'failed'
                         for item in recent)):
-            _save(path, log, 'no_progress')
-            return {}, None
+            return _finish(path, log, 'no_progress', counts, summary), None
         if child:
             log['agent'] = counts.agent
             log['root_turn_id'] = counts.root_turn
@@ -321,7 +361,7 @@ def _review(root: Path, event: dict, child: bool, policy_limit: int,
             return {'decision': 'block', 'reason': prompt}, None
         _attempt(log, counts, 'steer', REVIEW, status='delivery_pending')
         _save(path, log, 'delivery_pending')
-        return {}, dict(session_id=parent, turn_id=counts.turn, prompt=REVIEW, target=path,
+        return {}, dict(session_id=parent, turn_id=counts.turn, prompt=REVIEW, target=path, counts=counts,
                         attempt_number=log['attempts'][-1]['number'])
 
 
@@ -333,7 +373,7 @@ def _counts_from_log(log: dict) -> Counts:
                   channel=log.get('channel', ''), inputs=log.get('evidence', 0))
 
 
-def _complete_delivery(root: Path, delivery: dict, outcome: str) -> dict:
+def _complete_delivery(root: Path, delivery: dict, outcome: str, summary: StopSummary | None) -> dict:
     with locked_file(root / 'pirten' / 'reviews.lock'):
         target = delivery['target']
         log = _load(target, delivery['session_id'])
@@ -346,12 +386,12 @@ def _complete_delivery(root: Path, delivery: dict, outcome: str) -> dict:
             _save(target, log, 'delivery_pending')
             return {}
         attempt.update(transport='failed', error=outcome)
-        _save(target, log, outcome if outcome in ('no_socket', 'no_websockets', 'rejected', 'unavailable')
-              else 'failed')
-        return {}
+        status = outcome if outcome in ('no_socket', 'no_websockets', 'rejected', 'unavailable') else 'failed'
+        return _finish(target, log, status, delivery['counts'], summary)
 
 
-def stop(event: dict, root: Path, *, matched_prefixes: list[str] | None = None) -> dict:
+def stop(event: dict, root: Path, *, matched_prefixes: list[str] | None = None,
+         summary: StopSummary | None = None) -> dict:
     child = event.get('hook_event_name') == 'SubagentStop'
     parent = event.get('session_id')
     if not parent:
@@ -375,15 +415,17 @@ def stop(event: dict, root: Path, *, matched_prefixes: list[str] | None = None) 
             channel = 'auto'
         else:
             return {}
+        if child or not state.handoff.enabled:
+            summary = None
         result, delivery = _review(root, event, child, limit,
-                                   policy.include_subagents and not policy.block_subagents, channel)
+                                   policy.include_subagents and not policy.block_subagents, channel, summary)
         if delivery is None:
             return result
         try:
             outcome = _steer(delivery['session_id'], delivery['turn_id'], delivery['prompt'])
         except Exception as exc:
             outcome = type(exc).__name__
-        return _complete_delivery(root, delivery, outcome)
+        return _complete_delivery(root, delivery, outcome, summary)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, json.JSONDecodeError) as exc:
         sid = event.get('agent_id' if child else 'session_id') or parent

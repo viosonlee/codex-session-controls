@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Show cumulative user inputs, assistant replies and progress updates below
+  normal replies while handoff monitoring is on. Include the estimated
+  request margin when available. Check the last counts with `:cs handoff status`.
+
 ## 0.6.0
 
 ### Upgrade

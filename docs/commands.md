@@ -18,7 +18,7 @@ For terminal equivalents, see [terminal access](setup.md#terminal-access).
 | `:cs recall last` | References delivered by the last successful recall |
 | `:cs history stats` | Indexed events, coverage and unavailable, truncated or unpaired records |
 | `:cs history sessions` | Current reader and authorized history sources |
-| `:cs handoff status` | Effective policy, model, limits, usage, attempts, trigger and recovery paths when present |
+| `:cs handoff status` | Effective policy, model, limits, usage, [last reported message counts](handoff.md#end-of-reply-counts), attempts, trigger and recovery paths when present |
 | `:cs pirten status` | Shared model prefixes, reminder policy, delegation block and observed counts |
 | `:cs benchmark` | Offline retrieval benchmark using temporary synthetic sessions |
 

@@ -196,6 +196,26 @@ class RequestBudgetTests(unittest.TestCase):
         self.event('PostToolUse', model='demo', model_provider='other')
         self.assertIn('model requests: unknown / 90', self.command('handoff status'))
 
+    def test_stop_summary_uses_shared_estimate_and_configured_cutoff_until_handoff(self):
+        self.command('handoff config request 8 reserve-requests 4')
+        self.write('event_msg', type='item_completed', thread_id='main',
+                   item=dict(type='UserMessage', content=[dict(text='second')]))
+        self.write('event_msg', type='item_completed', thread_id='main',
+                   item=dict(type='AgentMessage', content=[dict(text='final')]))
+        self.response(1)
+        self.route(1)
+        self.route(2, kind='collab_spawn')
+        self.route(3, kind='guardian')
+        self.route(4, status=499, err_type='agent_canceled')
+        self.assertEqual(self.event('Stop', last_assistant_message='final'), {'systemMessage': (
+            '会话统计｜用户输入 2 条｜助手消息 2 条（正式回复 2，进度 0）｜请求估算 3/4，距交接线还剩 1 次')})
+        self.assertEqual(self.event('Stop', last_assistant_message='final'), {})
+        self.route(5)
+        result = self.event('Stop', last_assistant_message='final')
+        self.assertEqual(set(result), {'decision', 'reason'})
+        self.assertIn('SESSION_HANDOFF', result['reason'])
+        self.steer.assert_not_called()
+
     def test_review_in_flight_is_retired_when_budget_promotes_stop_to_handoff(self):
         self.command('handoff config request 2 reserve-requests 1')
         self.assertEqual(self.event('Stop', last_assistant_message='initial'), {})

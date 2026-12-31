@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 
 from .transcript import _guard, _message
 
@@ -63,6 +64,41 @@ class Counts:
                     turn_id=self.turn, root_turn_id=self.root_turn, evidence=self.evidence)
 
 
+@dataclass(frozen=True)
+class StopSummary:
+    """Usage at the handoff check. Only a terminal parent Stop can display it."""
+    requests: int | None
+    cutoff: int
+    other_report: dict | None = None
+
+    def output(self, counts: Counts, log: dict, *, review: dict | None = None) -> dict:
+        # Don't report a previous turn's reply, or emit a second line on replay.
+        previous = (log.get('last_summary'), self.other_report)
+        review = log if review is None else review
+        # The cursor holds only earlier turns. The returned Counts includes this one.
+        prior = log['cursor']['counts']
+        if (not counts.users or counts.replies <= prior['assistants'] - prior['commentary']
+                or counts.replies <= counts.replies_before_input
+                or any(isinstance(r, dict) and r.get('turn') == counts.turn
+                       and r.get('replies') == counts.replies for r in previous)):
+            return {}
+        included = (any(isinstance(values, dict) and 'review' in values.values()
+                        for values in review.get('review_turns', {}).values())
+                    or any(isinstance(r, dict) and r.get('reminder') is True for r in previous))
+        if counts.users < 2 and (included or review.get('inputs_satisfied')):
+            return {}
+        log['last_summary'] = dict(at=time.time_ns(), turn=counts.turn, users=counts.users,
+                                   replies=counts.replies, commentary=counts.commentary, reminder=included)
+        users = f'用户输入 {counts.users} 条'
+        if included:
+            users += '（含自动补充）'
+        text = (f'会话统计｜{users}｜助手消息 {counts.assistants} 条'
+                f'（正式回复 {counts.replies}，进度 {counts.commentary}）')
+        if self.requests is not None:
+            text += f'｜请求估算 {self.requests}/{self.cutoff}，距交接线还剩 {self.cutoff - self.requests} 次'
+        return {'systemMessage': text}
+
+
 def _instruction(item: dict, agent: str) -> bool:
     if not agent or item.get('recipient') != agent or item.get('author') != agent.rpartition('/')[0]:
         return False
@@ -74,7 +110,9 @@ def _instruction(item: dict, agent: str) -> bool:
 
 
 def _message_counts(counts: Counts, item: dict) -> None:
-    if item.get('phase') not in (None, 'commentary', 'final_answer'):
+    if item.get('phase') == 'progress':
+        item = dict(item, phase='commentary')
+    elif item.get('phase') not in (None, 'commentary', 'final_answer'):
         return
     message = _message(item)
     if not message:
@@ -142,7 +180,7 @@ def observe(event: dict, session_id: str, child: bool, log: dict) -> Counts | No
         cursor = log.get('cursor', {})
         header_end = stream.tell()
         offset = cursor.get('offset', header_end)
-        if (cursor.get('version') != 2 or cursor.get('file') != identity
+        if (cursor.get('version') != 3 or cursor.get('file') != identity
                 or not header_end <= offset <= info.st_size or _guard(stream, offset) != cursor.get('guard')):
             cursor = {}
             offset = header_end
@@ -177,6 +215,10 @@ def observe(event: dict, session_id: str, child: bool, log: dict) -> Counts | No
                     counts.turn = item['turn_id']
                     counts.root_turn = counts.turn
                 counts.root_turn = item.get('root_turn_id') or counts.root_turn
+            elif (kind == 'event_msg' and name == 'turn_aborted'
+                  and (item.get('turn_id') or counts.turn) == counts.turn):
+                # Paused recording skips journal abort markers. Require a fresh start.
+                counts.turn = ''
             elif kind == 'event_msg' and name == 'item_completed' and item.get('thread_id') == session_id:
                 message = item['item']
                 if message.get('type') in ('UserMessage', 'AgentMessage') and not _duplicate(message, seen, kind):
@@ -198,7 +240,7 @@ def observe(event: dict, session_id: str, child: bool, log: dict) -> Counts | No
         if counts.turn != event['turn_id']:
             return None
         offset = stream.tell()
-        log['cursor'] = dict(version=2, offset=offset, ordinal=ordinal, file=identity,
+        log['cursor'] = dict(version=3, offset=offset, ordinal=ordinal, file=identity,
                              guard=_guard(stream, offset), counts=asdict(counts), scoped=scoped,
                              completed=asdict(completed), legacy=asdict(legacy), seen=sorted(seen))
         _merge(counts, legacy, completed)

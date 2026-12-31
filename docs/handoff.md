@@ -85,6 +85,25 @@ Manual `on` starts a new attempt cycle. Manual `off` cancels an armed or
 requested handoff. Check status first. Repeating `on` while a handoff is
 underway can discard its pending state.
 
+## End-of-reply counts
+
+With monitoring on, a normal main-thread reply below the cutoffs can show
+a single line of [Stop hook output](https://github.com/openai/codex/blob/main/codex-rs/hooks/schema/generated/stop.command.output.schema.json)
+under the reply. The hook uses `systemMessage` and leaves the answer intact.
+It makes no extra model request. If the client hides hook messages, check
+`last stop` in `:cs handoff status` for the last reported counts.
+
+The line shows cumulative user inputs and assistant messages, split into
+final answers and progress updates. The [input reminder](setup.md#sending-one-reminder)
+uses the same counts. A confirmed reminder counts as a user input and is
+marked as such. The hook waits for the reply to that input. Turning off
+reminders leaves the summary available. An active handoff takes priority.
+Duplicate callbacks, interrupted turns, child stops and incomplete or
+unverifiable transcripts do not produce a new summary.
+
+When available, the line also shows estimated requests used and remaining
+until the configured request cutoff. Token or turn limits can trigger earlier.
+
 ## Budgets
 
 The first limit reached can trigger a request. Default cutoffs are the
