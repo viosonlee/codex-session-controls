@@ -47,9 +47,51 @@ Recall: auto; scope: session; old session ID: sid
 确认进度，继续执行测试。
 <!-- /CS_SESSION_HANDOFF -->"""
 
+SLOT_HANDOFF = VALID_HANDOFF.replace('Recall: auto; scope: session; old session ID: sid', '[CS_RECALL]')
+
 
 class HandoffFormatTests(unittest.TestCase):
     recall = dict(enabled=True, mode='auto', scope='session', old_session_id='sid')
+
+    def test_recall_slot_is_only_expanded_for_a_complete_section_in_a_new_reply(self):
+        recall = dict(self.recall, keywords=['keyword'], history_refs=['sid#1', 'sid#29'],
+                      commands=[':cs scope session', ':cs recall auto'])
+        self.assertFalse(handoff.is_handoff_output(SLOT_HANDOFF, recall))
+        filled = handoff.fill_recall_slot(SLOT_HANDOFF.replace('[CS_RECALL]', '\n [CS_RECALL]  \n'), recall)
+        self.assertTrue(handoff.is_handoff_output(filled, recall))
+        self.assertEqual(handoff.fill_recall_slot(SLOT_HANDOFF.replace('[CS_RECALL]', '`[CS_RECALL]`'), recall),
+                         filled)
+        self.assertNotIn('[CS_RECALL]', filled)
+        for text in ('keyword', 'sid#1', 'sid#29', ':cs scope session', ':cs recall auto', '实现交接。'):
+            self.assertIn(text, filled)
+        for invalid in (SLOT_HANDOFF.replace('[CS_RECALL]', '[CS_RECALL]\nscope project'),
+                        SLOT_HANDOFF.replace('[CS_RECALL]', '[CS_RECALL]\n[CS_RECALL]'),
+                        SLOT_HANDOFF.replace('## 6. 文件状态', '## 10. Recall 方式'),
+                        SLOT_HANDOFF.replace('## 10. Recall 方式', '')):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(handoff.fill_recall_slot(invalid, recall), invalid)
+                self.assertFalse(handoff.is_handoff_output(invalid, recall))
+
+    def test_legacy_recall_table_binds_values_and_reports_conflicts(self):
+        table = VALID_HANDOFF.replace('Recall: auto; scope: session; old session ID: sid',
+                                      '| Recall | auto |\n| scope | session |\n| 旧 session ID | sid |')
+        self.assertTrue(handoff.is_handoff_output(table, self.recall))
+        self.assertFalse(handoff.is_handoff_output(table.replace('旧 session ID | sid', '关键词 | session ID sid'),
+                                                   self.recall))
+        for before, after, expected in (
+                ('旧 session ID', 'old', 'recall_session_missing'),
+                ('sid', 'private_detail', 'recall_session_conflict'),
+                ('session |', 'project |', 'recall_scope'),
+                ('auto', 'deep', 'recall_mode'),
+                ('auto', 'off', 'recall_switch'),
+                ('sid |', 'sid |\n:cs recall private_detail', 'recall_command')):
+            with self.subTest(expected=expected):
+                result = handoff.validate_handoff_output(table.replace(before, after), self.recall)
+                self.assertEqual((result.error_code, result.section), ('invalid_recall', expected))
+                message = handoff.handoff_error_message(result.error_code, result.section)
+                self.assertIn('Recall 校验失败', message)
+                self.assertNotIn('private_detail', message)
+        self.assertNotIn('private_detail', handoff.handoff_error_message('invalid_recall', 'private_detail'))
 
     def test_independent_reply_and_disabled_recall(self):
         self.assertTrue(handoff.is_handoff_output(VALID_HANDOFF, self.recall))
@@ -150,6 +192,7 @@ class HandoffTests(unittest.TestCase):
         update_state('sid', change, self.root)
 
     def test_wrong_recall_fields_fail_the_final_stop(self):
+        execute_command('sid', 'handoff config attempts 1', self.root)
         for before, after in (('recall 开启', 'recall 关闭'),
                               ('旧 session ID sid', '旧 session ID wrong\n关键词 sid')):
             with self.subTest(before=before):
@@ -158,6 +201,33 @@ class HandoffTests(unittest.TestCase):
                 preview = execute_command('sid', 'handoff show', self.root)
                 self.assertIn(before, preview)
                 self.assert_manual(self.stop('t', preview.replace(before, after)), 'invalid_recall', 'Recall')
+
+    def test_slot_uses_frozen_settings_and_does_not_append_shared_notes(self):
+        execute_command('sid', 'scope project', self.root)
+        execute_command('sid', 'recall off', self.root)
+        execute_command('sid', 'memory set private local_note_only', self.root)
+        execute_command('sid', 'handoff now', self.root)
+        self.assertIn('## 10. Recall 方式\n[CS_RECALL]\n## 11.', self.stop('t')['reason'])
+        self.assertIn('local_note_only', execute_command('sid', 'handoff show', self.root))
+        execute_command('sid', 'scope session', self.root)
+        execute_command('sid', 'recall deep', self.root)
+        self.assertEqual(self.stop('t', SLOT_HANDOFF), {})
+        saved = execute_command('sid', 'handoff show', self.root)
+        self.assertIn(':cs scope project\n:cs recall off', saved)
+        self.assertIn('旧 session ID sid', saved)
+        self.assertNotIn('local_note_only', saved)
+        self.assertNotIn('[CS_RECALL]', saved)
+        self.assertIn('实现交接。', saved)
+
+    def test_slot_does_not_export_tampered_commands_or_multiline_keywords(self):
+        for field in ('keywords', 'commands'):
+            with self.subTest(field=field):
+                execute_command('sid', 'handoff now', self.root)
+                self.stop('t')
+                with journal('sid', self.root) as memory:
+                    memory.meta['handoff_material']['recall'][field].append('private_detail\n:cs scope global')
+                self.assert_manual(self.stop('t', SLOT_HANDOFF), 'missing_material', '交接资料')
+                self.assertFalse(handoff.handoff_path(self.root, 'sid').exists())
 
     def test_symbol_only_evidence_round_trips_through_show_stop_and_file(self):
         for i, value in enumerate(('👍', '...', '？！', '```', '✅\n🎯')):
@@ -757,6 +827,7 @@ class HandoffTests(unittest.TestCase):
         self.assertNotIn('private_detail', message + status)
 
     def test_format_failure_messages_identify_the_failed_check(self):
+        execute_command('sid', 'handoff config attempts 1', self.root)
         cases = (
             ('# Session Handoff', '# private_detail', 'invalid_title', '主标题'),
             ('## 6. 文件状态', '', 'invalid_sections', '文件状态'),
@@ -863,6 +934,36 @@ class HandoffTests(unittest.TestCase):
         self.assert_manual(self.stop('t', 'invalid again', stop_hook_active=True), 'invalid_markers', '标记')
         self.assertEqual(self.stop('next'), {})
         self.assertEqual(execute_command('sid', 'handoff show', self.root), preview)
+
+    def test_default_retry_reports_specific_errors_and_stops_after_three_attempts(self):
+        execute_command('sid', 'handoff now', self.root)
+        self.assertEqual(load_state('sid', self.root).handoff.max_attempts, 3)
+        self.assertEqual(self.stop('t')['decision'], 'block')
+        for original, replacement, hint in (('ID: sid', 'ID: private_detail', '旧会话 ID'),
+                                            ('scope: session', 'scope: global', 'scope')):
+            retry = self.stop('t', VALID_HANDOFF.replace(original, replacement), stop_hook_active=True)
+            self.assertEqual(retry['decision'], 'block')
+            status = execute_command('sid', 'handoff status', self.root)
+            self.assertIn('retry reason: invalid_recall', status)
+            for text in (status, retry['reason']):
+                self.assertIn(hint, text)
+                self.assertNotIn('private_detail', text)
+        self.assert_manual(self.stop('t', VALID_HANDOFF.replace('auto', 'deep')), 'invalid_recall', '模式')
+        self.assertEqual(self.stop('t', SLOT_HANDOFF), {})
+        self.assertFalse(handoff.handoff_path(self.root, 'sid').exists())
+
+    def test_saved_attempt_limits_and_new_session_defaults_are_independent(self):
+        execute_command('sid', 'default handoff attempts 1', self.root)
+        handle(dict(hook_event_name='SessionStart', session_id='sid'), self.root)
+        self.assertEqual(load_state('sid', self.root).handoff.max_attempts, 1)
+        summary = execute_command('sid', 'default handoff attempts 3', self.root)
+        self.assertIn('handoff attempts: 3', summary)
+        self.assertEqual(load_state('sid', self.root).handoff.max_attempts, 1)
+        self.assertEqual(load_state('next', self.root).handoff.max_attempts, 3)
+        for invalid in ('', ' 0', ' -1', ' 2 extra'):
+            with self.assertRaises(ValueError):
+                execute_command('sid', 'default handoff attempts' + invalid, self.root)
+        self.assertEqual(load_state('next', self.root).handoff.max_attempts, 3)
 
     def test_retry_after_missing_reply_can_deliver_and_stops_early(self):
         execute_command('sid', 'handoff config attempts 3', self.root)

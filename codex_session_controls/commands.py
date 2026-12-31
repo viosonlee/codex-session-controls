@@ -198,7 +198,8 @@ def _format_defaults(root: Path | None) -> str:
             f"{selection} ({handoff.token_threshold} tokens/{handoff.turn_threshold} turns); archive "
             f"{'on' if raw.get('archive', {}).get('enabled') else 'off'}; pirten {pirten.mode} (max {pirten.max_attempts}); "
             f"block subagents on match: {'on' if pirten.block_subagents else 'off'}; "
-            f"launch mode: {handoff.launch_mode}, auto-launch: {handoff.auto_launch}, counts: {handoff.counts}")
+            f"launch mode: {handoff.launch_mode}, auto-launch: {handoff.auto_launch}, counts: {handoff.counts}, "
+            f"handoff attempts: {handoff.max_attempts}")
 
 
 def _reset_state(state: SessionState, root: Path | None) -> None:
@@ -347,6 +348,10 @@ def _default_command(tokens: list[str], root: Path | None) -> str:
             value['handoff'].update(setting)
         elif tokens[:2] == ['handoff', 'counts']:
             value['handoff']['counts'] = _counts_mode(tokens[2:])
+        elif tokens[:2] == ['handoff', 'attempts']:
+            if len(tokens) != 3:
+                raise CommandError('usage: default handoff attempts N')
+            value['handoff']['max_attempts'] = _integer(tokens[2], 'attempts', 1)
         elif tokens[0] == 'recall':
             value.update(_recall_settings(tokens[1:]))
         elif tokens[0] == 'handoff':
@@ -479,10 +484,11 @@ def _handoff_status(state: SessionState, memory: Memory, root: Path) -> str:
             lines.append("draft: draft_save_failed")
     if error:
         lines.append(f"config error: {error}")
-    if meta.get('handoff_state') in {'manual_required', 'failed'}:
+    retrying = meta.get('handoff_state') == 'requested' and meta.get('handoff_error_code')
+    if retrying or meta.get('handoff_state') in {'manual_required', 'failed'}:
         code = meta.get('handoff_error_code')
         error = handoff_error_message(code, meta.get('handoff_error_section'), include_code=True)
-        lines.append(f"error: {error}")
+        lines.append(f"{'retry reason' if retrying else 'error'}: {error}")
     lines.append(launcher.status(state, meta, root))
     return "\n".join(lines)
 
@@ -560,6 +566,7 @@ def _handoff_command(session_id: str, tokens: list[str], root: Path, *,
                             handoff_attempts=0, handoff_token_rearm_pending=False)
             elif meta['handoff_state'] in {'requested', 'armed'}:
                 # A cancelled attempt must not exhaust a later automatic cycle.
+                clear_handoff_error(meta)
                 meta.update(handoff_state='idle', handoff_attempts=0, handoff_trigger=None)
         elif action == 'auto':
             state.handoff.mode = 'auto'
@@ -640,6 +647,7 @@ def execute_command(session_id: str, argline: str, root: Path | None = None, *,
             ':cs handoff config model-prefix PREFIX[,PREFIX...] — replace this session’s list, use "" to clear',
             ':cs default handoff model-prefix PREFIX[,PREFIX...] — set new session defaults, use "" to clear',
             ":cs handoff config request 100 reserve-requests 10 — set the estimated model request budget",
+            ":cs handoff config attempts N | :cs default handoff attempts N — total handoff requests per cycle",
             ":cs history ask QUESTION | search TEXT | show ID | range FIRST LAST | files | file PATH | tools | errors | stats | sessions",
             ":cs history grant SOURCE [--via PARENT | --scope lineage|project|global] | revoke SOURCE",
             ":cs history archive status|verify|on|off|sync|rebuild|clean",

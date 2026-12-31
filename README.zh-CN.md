@@ -128,7 +128,8 @@ automatic match: no
 Magpie 统计默认关闭。需要时在插件数据目录中新建 `magpie.json`，用 `{"providers":["demo-east","demo-west"]}` 这样的格式填写实际共享额度的渠道名。名单独立于模型前缀，仅保存在本机。启用后，插件按共享会话 ID 统计本机 `~/.config/magpie/usage.jsonl` 的请求。主线程与网关记录去重，另计共享额度的子代理请求和上游已返回成功的取消请求。自动审批（Guardian）单列，暂不计入。用 `:cs handoff status` 查看明细。没有网关数据时沿用本地线程估算，设置 `CODEX_SESSION_CONTROLS_MAGPIE_USAGE=0` 可关闭网关日志读取。详见[请求统计](docs/handoff.md#how-usage-is-counted)。
 
 - `:cs handoff on` 和 `:cs handoff off` 手动固定当前会话的开关。`:cs handoff auto` 恢复按模型名判断。
-- `:cs handoff now` 排队请求一次交接。先让 Codex 完成下一次正常回复。自动启动关闭时，可核对生成的 `SESSION_HANDOFF` 后执行 `:cs handoff launch` 或手动复制。
+- `:cs handoff now` 排队请求一次交接。先让 Codex 完成下一次正常回复。交接回复的第 10 节可能显示 `[CS_RECALL]`，本机会在保存前根据交接快照填入召回设置、旧会话 ID 和历史引用。用 `:cs handoff show` 查看或复制完整版本。只有正式稿通过校验后才可启动新会话。
+- 每份交接稿默认最多尝试 3 次，包含首次请求。生成成功后立即停止重试。已保存的设置继续生效，用 `:cs handoff config attempts 3` 修改当前会话，用 `:cs default handoff attempts 3` 修改新会话默认值。设为 1 可关闭重试。`:cs handoff status` 会显示重试或失败的具体原因。
 - 如果没能完成交接，先用 `:cs handoff status` 查状态和草稿路径，再用 `:cs handoff show` 取回可复制版本。详见[交接与恢复](docs/handoff.md)。
 
 ### 哪些内容会保留

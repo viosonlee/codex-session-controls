@@ -11,7 +11,7 @@ import sqlite3
 import stat
 from typing import Iterator, NamedTuple
 
-from .handoff import marked, matches_handoff_request
+from .handoff import marked, matches_handoff_request, recall_commands
 from .history import handoff_references
 from .redaction import (REDACTION_VERSION, has_current_redaction, redact, redact_fields,
                         redact_legacy_assistant)
@@ -556,9 +556,8 @@ class Memory:
             "mode": recall_mode,
             "scope": getattr(state, "scope", "session"),
             "old_session_id": getattr(state, "session_id", ""),
-            "commands": [f":cs scope {getattr(state, 'scope', 'session')}",
-                         f":cs recall {recall_mode if recall_enabled else 'off'}"],
         }
+        recall["commands"] = recall_commands(recall)
         material = {
             "session_id": getattr(state, "session_id", ""),
             "cwd": self.meta.get("cwd"),

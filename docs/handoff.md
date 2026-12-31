@@ -13,8 +13,9 @@ launches can send it directly. Neither route grants access to history.
    handoff is off. It preserves the automatic switch.
 3. Send a normal prompt, for example, “Finish the current check and report
    what remains.” At the reply boundary the hook requests a handoff.
-4. Review the final message for accuracy and sensitive information. Use
-   `:cs handoff show` to retrieve a copyable version. Paste it in the new
+4. Use `:cs handoff show` to retrieve the complete copy. The raw reply
+   can still show `[CS_RECALL]` where the hook inserts the Recall section.
+   Review the completed text for accuracy and sensitive information. Paste it in the new
    conversation and tell Codex what to do next.
 
 ## Start a new session
@@ -201,7 +202,7 @@ assistant messages. Missing usage is reported as `unknown`.
 Send each line separately. These examples set the built-in values.
 
 ```text
-:cs handoff config token 250000 turn 90 reserve-tokens 12000 reserve-turns 1 attempts 1
+:cs handoff config token 250000 turn 90 reserve-tokens 12000 reserve-turns 1 attempts 3
 :cs handoff config request 100 reserve-requests 10
 ```
 
@@ -308,30 +309,37 @@ All paths are relative to the [state directory](../SECURITY.md#local-files).
 
 ### Validation and retries
 
-- The first eligible `Stop` near a limit returns a continuation instruction.
-  The next `Stop` checks unique markers, the title, 11 ordered sections,
-  three progress subsections, nonempty content and the frozen recall
-  settings and session ID.
-  It saves a valid reply without blocking again in the same epoch. Recall
-  commands and a fenced startup prompt are optional.
-  Explicit recall switches, modes, scopes and old session IDs must agree with
-  the frozen settings. Keyword lists and quoted notes cannot supply them.
+- The first eligible `Stop` near a limit asks the model to write the summary
+  and leave only `[CS_RECALL]` in section 10. The next `Stop` fills that slot
+  from the same frozen snapshot, including the session ID, recall settings,
+  commands, keywords and history references. This step makes no model request
+  and does not append shared notes. A complete older reply can still pass
+  validation, including one that uses a Markdown table for recall fields.
+- Before saving, the hook checks unique markers, the title, 11 ordered sections,
+  three progress subsections, nonempty content and the frozen recall fields.
+  Explicit switches, modes, scopes, old session IDs, commands and event
+  references must agree with the frozen data. Keyword lists and quoted notes
+  cannot supply them. A placeholder in a saved file is never filled on read.
   `:cs handoff show` checks the saved reply against the file's own masked
   evidence and the journal's request identity. This preserves the final
   reply even when the database loses its evidence. If the file is missing,
   outdated, damaged or conflicts with intact frozen data, recovery uses the
   frozen database copy, then the current period's local history.
-- `attempts` caps the total requests for one handoff, including the first
-  (default 1). With `attempts 3`, a missing or invalid reply can trigger up
+- `attempts` caps the total requests for one handoff, including the first.
+  The built-in default is 3. Existing sessions and saved defaults keep their
+  values. Use `:cs handoff config attempts 3` for this session and
+  `:cs default handoff attempts 3` for new sessions. Set either to 1 to
+  disable retries. With `attempts 3`, a missing or invalid reply can trigger up
   to two more requests using the same frozen evidence. A valid reply ends
   the cycle. Retries require the same turn that requested the handoff. A
   competing active Stop hook cannot start a new request.
   Damaged or stale evidence, prompt overflow and save failures go directly
   to manual recovery.
 - If automatic handoff cannot finish, the hook explains why and suggests
-  `:cs handoff show`. `:cs handoff status` shows the failure code and a safe
-  description. Raw replies and filesystem exceptions stay out of the error
-  message. A new request, manual enable, reset or successful delivery clears it.
+  `:cs handoff show`. `:cs handoff status` displays the latest retry reason or
+  terminal error, including which Recall check failed. Raw replies and
+  filesystem exceptions stay out of the error message. A new request,
+  manual enable, reset or successful delivery clears it.
 - The complete `Stop` handoff prompt, including reset instructions and JSON,
   is limited to 7,500 UTF-8 bytes. When trimming the model's copy, the tool
   removes duplicate history, shared notes, older messages and keywords

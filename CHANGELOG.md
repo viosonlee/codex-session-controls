@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Stop fills the Recall section from the frozen handoff before validation
+  and launch. Use `:cs handoff show` for the complete text. Status identifies
+  failed Recall checks. The built-in attempt limit is now three, including
+  the first request. Saved limits remain in effect. Use
+  `:cs default handoff attempts 3` to update the limit for future sessions.
 - The one-time input reminder can now follow the first progress update or
   tool call. Rerun `install` and review `PostModelRequest` in `/hooks`.
   `PostToolUse` and `Stop` also check for a reminder.

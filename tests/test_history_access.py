@@ -411,6 +411,7 @@ class AccessTests(unittest.TestCase):
         self.assertIn('handoff: off', self.command('C', 'handoff status'))
 
     def test_handoff_rejects_dropped_reference_and_recovers_frozen_summary(self):
+        self.command('A', 'handoff config attempts 1')
         self.command('A', 'handoff now')
         event = dict(hook_event_name='Stop', session_id='A', turn_id='same')
         dispatch(dict(event, last_assistant_message='progress_A'))
@@ -419,7 +420,48 @@ class AccessTests(unittest.TestCase):
         response = dispatch(dict(event, last_assistant_message=final.replace('A#3', 'D#3')))
         self.assertIn('systemMessage', response)
         self.assertIn('invalid_recall', self.command('A', 'handoff status'))
+        self.assertIn('本次交接以外', self.command('A', 'handoff status'))
         self.assertEqual(self.command('A', 'handoff show'), final)
+
+    @patch.dict(os.environ, PASEO_HOME='', CODEX_SESSION_CONTROLS_LAUNCH_DEPTH='')
+    @patch('codex_session_controls.launcher._start', return_value='sent')
+    def test_retry_fills_frozen_references_before_a_single_automatic_launch(self, start):
+        self.command('A', 'handoff config model-prefix demo turn 1 reserve-turns 0')
+        self.command('A', 'handoff auto-launch auto')
+        event = dict(hook_event_name='Stop', session_id='A', turn_id='same',
+                     model='demo-large', cwd=str(self.root))
+        first = dispatch(dict(event, last_assistant_message='progress_A'))
+        self.assertEqual(first['decision'], 'block')
+        self.assertIn('[CS_RECALL]', first['reason'])
+        draft = self.command('A', 'handoff show')
+        before, tail = draft.split('## 10. Recall 方式')
+        _, after = tail.split('## 11. 新会话启动提示词')
+        event['stop_hook_active'] = True
+        retry = dispatch(dict(event, last_assistant_message=draft.replace('A#3', '')))
+        self.assertEqual(retry['decision'], 'block')
+        self.assertIn('历史引用不完整', retry['reason'])
+        start.assert_not_called()
+        template = (before + 'assistant-only update\n## 10. Recall 方式\n[CS_RECALL]\n'
+                    + '## 11. 新会话启动提示词' + after)
+        response = dispatch(dict(event, last_assistant_message=template))
+        self.assertIn('sent', response['systemMessage'])
+        saved = self.command('A', 'handoff show')
+        self.assertIn('assistant-only update', saved)
+        section = saved.split('## 10. Recall 方式')[1]
+        for ref in ('A#1', 'A#2', 'A#3', 'A#4'):
+            self.assertIn(ref, section)
+        self.assertNotIn('[CS_RECALL]', saved)
+        self.assertIn(saved, start.call_args.args[0]['prompt'])
+        self.assertNotIn('retry reason', self.command('A', 'handoff status'))
+        self.assertEqual(dispatch(dict(event, last_assistant_message=template)), {})
+        self.assertIn('already requested', self.command('A', 'handoff launch'))
+        start.assert_called_once()
+        path = handoff.handoff_path(self.root, 'A')
+        path.write_text(path.read_text().replace(saved, template))
+        with self.assertRaisesRegex(ValueError, 'no verified final'):
+            self.command('A', 'handoff launch')
+        start.assert_called_once()
+        self.assertFalse(self.catalog.exists())
 
     def grant_legacy_source(self):
         with journal('legacy', self.root) as memory:

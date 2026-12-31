@@ -14,7 +14,7 @@ from .memory import Memory, journal, open_memory, shared_path
 from .pirten_rollout import ACTION_EVENTS, StopSummary
 from .state import SessionState, load_state, locked_file, matching_model_prefixes, save_state, session_path, utc_now
 from .transcript import handoff_model, is_review_reply, model_rollout, sync, sync_usage
-from .handoff import (PROMPT_BYTES, clear_handoff_checkpoints, clear_handoff_error, handoff_error_message,
+from .handoff import (clear_handoff_checkpoints, clear_handoff_error, fill_recall_slot, handoff_error_message,
                       has_handoff_draft, observe_handoff_tokens,
                       render_deterministic_handoff, render_handoff_prompt, save_handoff,
                       save_handoff_draft, validate_handoff_output)
@@ -154,10 +154,16 @@ def _tool_checkpoint_due(meta: dict, state: SessionState) -> bool:
             or not has_handoff_draft(meta))
 
 
-def _manual_required(memory: Memory, code: str, section: str | None = None) -> dict:
+def _record_error(memory: Memory, code: str, section: str | None) -> str:
     message = handoff_error_message(code, section)
-    memory.meta.update(handoff_state='manual_required', handoff_error_code=code,
+    memory.meta.update(handoff_error_code=code,
                        handoff_error_section=section, handoff_error=f'{code}: {message}')
+    return message
+
+
+def _manual_required(memory: Memory, code: str, section: str | None = None) -> dict:
+    memory.meta['handoff_state'] = 'manual_required'
+    message = _record_error(memory, code, section)
     return {'systemMessage': f'{message}。请使用 :cs handoff show 获取可复制版本。'}
 
 
@@ -168,13 +174,12 @@ def _request_handoff(memory: Memory, material: dict, *, retry_reason: str = '') 
         handoff_baseline_message_id=memory.db.execute(
             'SELECT coalesce(max(id), 0) FROM messages').fetchone()[0],
     )
-    prompt = render_handoff_prompt(material)
+    prompt = render_handoff_prompt(material, retry_reason=retry_reason)
+    if prompt is None and retry_reason:
+        # A hint must never displace essential evidence or prevent a retry.
+        prompt = render_handoff_prompt(material)
     if prompt is None:
         return _manual_required(memory, 'prompt_budget_exceeded')
-    if retry_reason:
-        hint = f'上次交接未通过校验，{retry_reason}。请重新生成完整交接稿。\n'
-        if len((hint + prompt).encode()) <= PROMPT_BYTES:
-            prompt = hint + prompt
     memory.meta['handoff_state'] = 'requested'
     return {'decision': 'block', 'reason': prompt}
 
@@ -234,7 +239,7 @@ def _advance_handoff(memory: Memory, state: SessionState, event: dict, root: Pat
         if not isinstance(message, str) or not message.strip():
             message = memory.latest_handoff_reply()
         # Check the same masked text that will be saved and later recovered.
-        final = redact(message) if message else ''
+        final = redact(fill_recall_slot(message, material['recall'])) if message else ''
         result = validate_handoff_output(final, material['recall'])
         if result.error_code:
             # Codex also sets stop_hook_active for our own continuation.
@@ -244,7 +249,7 @@ def _advance_handoff(memory: Memory, state: SessionState, event: dict, root: Pat
             if (isinstance(turn, str) and turn and turn == memory.meta['handoff_requested_turn']
                     and type(attempts) is int and 0 < attempts < state.handoff.max_attempts
                     and material == memory.meta['handoff_material']):
-                reason = handoff_error_message(result.error_code, result.section)
+                reason = _record_error(memory, result.error_code, result.section)
                 return _request_handoff(memory, material, retry_reason=reason)
             return _manual_required(memory, result.error_code, result.section)
         # A reply to a pre-upgrade prompt may repeat a keyword without its original label.

@@ -533,6 +533,7 @@ class ModelHandoffPolicyTests(unittest.TestCase):
         self.assertEqual(self.command('show'), saved)
 
     def test_failed_and_manual_required_are_never_rearmed_by_model_or_auto(self):
+        self.command('config attempts 1')
         self.event(prompt='start', model='demo')
         self.command('now')
         self.event('Stop', last_assistant_message='progress')

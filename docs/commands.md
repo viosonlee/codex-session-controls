@@ -218,6 +218,8 @@ Read [launch requirements and outcomes](handoff.md#start-a-new-session) before e
 | `:cs handoff now` | Request a one-time handoff after the next normal reply. |
 | `:cs handoff show` | Recover a copyable summary or preview the current evidence. |
 | `:cs handoff config turn 90 reserve-turns 1` | Change only the named settings. See [all thresholds](handoff.md#budgets). |
+| `:cs handoff config attempts 3` | Allow up to three model requests for one handoff, including the first. Set to 1 to disable [retries](handoff.md#validation-and-retries). |
+| `:cs default handoff attempts 3` | Set the attempt limit for future sessions. Existing sessions keep their limit. |
 | `:cs handoff reset` | Cancel pending work and start a new evidence period. |
 | `:cs update --check` | Fetch from `origin` to check for updates. |
 | `:cs update` | [Fast-forward a clean Git checkout](setup.md#updates-and-removal). |
