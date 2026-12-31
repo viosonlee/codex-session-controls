@@ -81,7 +81,8 @@ def handoff_error_message(code: str | None, section: str | None = None, *, inclu
 
 
 def clear_handoff_checkpoints(meta: dict) -> None:
-    for key in ('handoff_pending_tokens', 'handoff_request_notified', 'handoff_draft_path', 'handoff_draft_at',
+    for key in ('handoff_pending_tokens', 'handoff_token_notified', 'handoff_request_notified',
+                'handoff_draft_path', 'handoff_draft_at',
                 'handoff_draft_event', 'handoff_draft_error', 'handoff_draft_for_threshold',
                 'handoff_draft_for_tokens', 'handoff_deferred_enabled'):
         meta.pop(key, None)

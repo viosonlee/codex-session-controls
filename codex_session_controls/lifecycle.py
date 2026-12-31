@@ -147,11 +147,30 @@ def _tool_checkpoint_due(meta: dict, state: SessionState) -> bool:
     token = 'handoff_pending_tokens' in meta
     if not (request or token):
         return False
-    # A prior warning is independent of the file and of a later token crossing.
+    # A compact or interrupt can write the draft without notifying the model.
     return ((request and meta.get('handoff_request_notified') != state.handoff.request_cutoff)
-            or (token and not meta.get('handoff_draft_for_tokens'))
+            or (token and (not meta.get('handoff_token_notified') or not meta.get('handoff_draft_for_tokens')))
             or bool(meta.get('handoff_draft_error'))
             or not has_handoff_draft(meta))
+
+
+def _tool_handoff_warning(meta: dict, state: SessionState) -> dict:
+    reasons = []
+    if 'handoff_pending_tokens' in meta and not meta.get('handoff_token_notified'):
+        reasons.append(f"会话上下文曾达到 {meta['handoff_pending_tokens']} Token")
+        meta['handoff_token_notified'] = True
+    if _requests_due(meta, state) and meta.get('handoff_request_notified') != state.handoff.request_cutoff:
+        reasons.append(f"当前会话估计已用 {request_budget.estimate(meta)} 次模型请求")
+        meta['handoff_request_notified'] = state.handoff.request_cutoff
+    if not reasons:
+        return {}
+    return {'hookSpecificOutput': {
+        'hookEventName': 'PostToolUse',
+        'additionalContext': (
+            '，'.join(reasons) + '，已达交接触发点。'
+            '请停止发起新的工具调用，用本次最终回复简要说明进度、未完成事项和下一步。'
+            '随后由 Stop Hook 请求正式交接。'),
+    }}
 
 
 def _record_error(memory: Memory, code: str, section: str | None) -> str:
@@ -275,10 +294,10 @@ def _advance_handoff(memory: Memory, state: SessionState, event: dict, root: Pat
     trigger = _usage_trigger(memory, state)
     if not trigger:
         return {}
-    memory.meta.pop('handoff_pending_tokens', None)
+    pending_tokens = memory.meta.pop('handoff_pending_tokens', None)
     snapshot_id = memory.snapshot('handoff', state.compression.keep_replies)
     material = memory.handoff_material(snapshot_id, state, root, Path(event.get('cwd') or Path.cwd()))
-    if current == 'armed' or _requests_due(memory.meta, state):
+    if current == 'armed' or pending_tokens is not None or _requests_due(memory.meta, state):
         # A provider can refuse the continuation. Preserve the latest work
         # even when there was no tool callback before this reply.
         _save_draft(memory.meta, state, 'Stop', root, material)
@@ -665,17 +684,7 @@ def _handle(event: dict, root: Path, state: SessionState) -> dict | StopSummary 
             if name == 'PostToolUse' and not _tool_checkpoint_due(meta, state):
                 return {}
             _recovery_draft(memory, state, event, root)
-            if (name == 'PostToolUse' and _requests_due(meta, state)
-                    and meta.get('handoff_request_notified') != state.handoff.request_cutoff):
-                meta['handoff_request_notified'] = state.handoff.request_cutoff
-                return {'hookSpecificOutput': {
-                    'hookEventName': name,
-                    'additionalContext': (
-                        f"当前会话估计已用 {request_budget.estimate(meta)} 次模型请求，已达交接触发点。"
-                        "请停止发起新的工具调用，用本次最终回复简要说明进度、未完成事项和下一步。"
-                        "随后由 Stop Hook 请求正式交接。"),
-                }}
-            return {}
+            return _tool_handoff_warning(meta, state) if name == 'PostToolUse' else {}
         if name == 'SessionStart' and event.get('source') == 'compact':
             if not meta.get('compacting') or meta.get('handoff_draft_error') or not has_handoff_draft(meta):
                 _recovery_draft(memory, state, event, root)

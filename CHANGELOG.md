@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Token usage reaching the handoff cutoff during tool use now prompts
+  the model to wrap up. The next eligible Stop refreshes the recovery
+  draft before requesting a formal handoff.
 - Stop fills the Recall section from the frozen handoff before validation
   and launch. Use `:cs handoff show` for the complete text. Status identifies
   failed Recall checks. The built-in attempt limit is now three, including

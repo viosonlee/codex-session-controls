@@ -46,6 +46,17 @@ class HandoffEventTests(unittest.TestCase):
         self.assertIn('累计请求估算 ' + usage, extra['additionalContext'])
         self.assertNotIn('已达交接触发点', extra['additionalContext'])
 
+    def assert_token_warning(self, peak, **kwargs):
+        result = self.event('PostToolUse', **kwargs)
+        self.assertEqual(set(result), {'hookSpecificOutput'})
+        extra = result['hookSpecificOutput']
+        self.assertEqual(extra['hookEventName'], 'PostToolUse')
+        warning = extra['additionalContext']
+        self.assertIn(f'{peak} Token', warning)
+        self.assertIn('停止发起新的工具调用', warning)
+        self.assertNotIn('会话统计', warning)
+        return warning
+
     def usage(self, *values, window=380000):
         with self.log.open('a') as stream:
             for value in values:
@@ -239,7 +250,7 @@ class HandoffEventTests(unittest.TestCase):
         self.command('handoff config request 100 reserve-requests 10')
         self.write('event_msg', type='user_message', turn_id='t', message='new task after raising cutoff')
         self.usage(238000)
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_token_warning(238000)
         self.assertEqual(self.meta()['handoff_pending_tokens'], 238000)
         self.assertNotEqual(before, self.assert_draft('new task after raising cutoff'))
         self.assertEqual(self.event('Stop', last_assistant_message='done')['decision'], 'block')
@@ -305,7 +316,7 @@ class HandoffEventTests(unittest.TestCase):
     def test_armed_handoff_saves_on_token_crossing(self):
         self.command('handoff now')
         self.usage(245000, 40000)
-        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_token_warning(245000)
         self.assert_draft()
         self.assertEqual(self.meta()['handoff_state'], 'armed')
         self.assertEqual(self.event('Stop', last_assistant_message='manual work')['decision'], 'block')
@@ -533,17 +544,45 @@ class HandoffEventTests(unittest.TestCase):
         self.assertEqual(self.event('PostToolUse'), {})
         self.assertFalse(self.draft.exists())
         self.usage(238000)
-        result = self.event('PostToolUse', tool_response='untrusted tool response')
-        self.assertNotIn('decision', result)
+        warning = self.assert_token_warning(238000, tool_response='untrusted tool response')
+        self.assertNotIn('untrusted tool response', warning)
         body = self.assert_draft()
         self.assertNotIn('untrusted tool response', body)
         stamp = self.draft.stat().st_mtime_ns
         self.assertIn('pending tokens: 238000', self.command('handoff status'))
         self.usage(40000)
-        self.event('PostToolUse')
+        self.assertEqual(self.event('PostToolUse'), {})
         self.assertEqual(self.draft.stat().st_mtime_ns, stamp)
         self.assertEqual(self.meta()['handoff_attempts'], 0)
         self.assertEqual(self.event('Stop', last_assistant_message='done').get('decision'), 'block')
+        self.assert_draft('done')
+
+    def test_token_warning_survives_existing_compaction_draft_and_resets_with_cycle(self):
+        self.usage(238125)
+        self.event('PreCompact')
+        self.assert_draft()
+        self.event('SessionStart', source='compact')
+        self.usage(40000)
+        self.assert_token_warning(238125)
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.command('handoff reset')
+        self.event('UserPromptSubmit', turn_id='next', prompt='second task')
+        self.usage(245000)
+        self.assert_token_warning(245000, turn_id='next')
+
+    def test_both_limits_warn_once_even_if_draft_needs_retry(self):
+        self.command('handoff config request 2 reserve-requests 1')
+        self.response(1)
+        self.usage(238125)
+        with patch('codex_session_controls.lifecycle.save_handoff_draft', side_effect=OSError('private')):
+            warning = self.assert_token_warning(238125)
+        self.assertIn('1 次模型请求', warning)
+        self.assertNotIn('private', warning)
+        self.assertFalse(self.draft.exists())
+        self.assertEqual(self.event('PostToolUse'), {})
+        self.assert_draft()
+        self.assertEqual(self.event('Stop', last_assistant_message='done')['decision'], 'block')
+        self.assertEqual(self.meta()['handoff_trigger'], 'token_and_request')
 
     def test_tool_usage_check_leaves_history_cursor_and_does_not_replay_samples(self):
         self.usage(245000)

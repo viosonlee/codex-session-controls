@@ -245,8 +245,11 @@ the available log. Keep the file outside the source tree.
   Without gateway evidence the original per-thread estimate applies.
 - With automatic handoff enabled, `PostToolUse` checks incremental usage during
   long turns. The first token crossing is remembered even when a later sample
-  drops below the cutoff in the same batch or after compaction. The next
-  eligible `Stop` requests a handoff using the latest work. Tool calls do
+  drops below the cutoff in the same batch or after compaction. At the first
+  tool completion that sees the crossing, the hook asks the model to stop
+  calling tools and wrap up. It also saves a masked recovery draft when
+  evidence is available. The next eligible `Stop` refreshes the draft and
+  requests a handoff using the latest work. Tool calls do
   not count as completed turns. `handoff status` shows the pending token
   value, latest hook and draft path. Turning handoff off or resetting clears
   the pending crossing. When a unique rollout is available, enabling handoff
@@ -255,7 +258,8 @@ the available log. Keep the file outside the source tree.
 - One long turn can involve many model requests. The default request budget
   is 100 with 10 reserved for wrapping up. At 90 estimated requests the next
   tool completion saves a masked recovery draft when evidence is available
-  and sends a one-time instruction to finish the current reply. When the
+  and sends a one-time instruction to finish the current reply. If both
+  limits are reached together, one instruction covers both. When the
   latest request has a unique history event, an in-progress draft can cite
   up to three recent tool pairs from that attempt by event number. The next
   eligible `Stop` refreshes the draft and requests the formal handoff. A
@@ -273,7 +277,7 @@ the available log. Keep the file outside the source tree.
   After a reset, the request guard waits for a new response to trigger again.
   Local usage records can lag or omit failed requests. The provider may
   count differently, and a client can ignore the wrap-up instruction.
-  Increase `reserve-requests` for more margin. If a continuation fails,
+  Increase `reserve-requests` or `reserve-tokens` for more margin. If a continuation fails,
   check the draft path in `:cs handoff status` or use `:cs handoff show`.
 
 ## Drafts and recovery
